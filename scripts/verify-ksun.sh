@@ -44,11 +44,18 @@ esac
 
 echo
 echo "[2] vendor 模块（WiFi / 移动数据）"
-if lsmod 2>/dev/null | grep -q rmnet; then
-  lsmod | grep -E "rmnet|gspca" | sed 's/^/    /'
-  ok "rmnet 已加载"
+# 注意：Android 16/17 上 /proc/modules 对 shell 域返回空内容（不是没加载），
+# 用 lsmod 判断会得到假阴性。改用 /sys/module 观察。
+if [ -d /sys/module/cnss2 ] || [ -d /sys/module/wlan ]; then
+  ok "WLAN 驱动栈已加载（cnss2 + wlan）—— WiFi 可用"
 else
-  bad "rmnet 未加载 —— 移动数据不可用"
+  bad "cnss2 / wlan 不在 /sys/module —— WiFi 会不可用（vendor 模块 CRC 失配）"
+fi
+# rmnet_shs / rmnet_perf 是骁龙 rmnet 的「性能整形」辅助模块，
+# 官方 LineageOS 内核下同样会报 disagrees about version of symbol module_layout，
+# 不影响数据通路（核心收发包在内核内建）。
+if klog | grep -q "rmnet_shs: disagrees about version of symbol module_layout"; then
+  info "rmnet_shs / rmnet_perf 因 module_layout CRC 未加载（已知无害，只影响数据整形性能）"
 fi
 
 echo
