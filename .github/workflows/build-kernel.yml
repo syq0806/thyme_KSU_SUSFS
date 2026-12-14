@@ -288,12 +288,12 @@ jobs:
           #    read 钩子只替换 f_op 为代理 read_proxy，但 read_proxy 在「读到 EOF」
           #    之后才追加 rc；init 读 init.rc 前会 fstat(fd,&st) 拿 st_size，
           #    读到原文件末尾就停，永远触发不到追加。必须再 hook fstat
-          #    （__NR_newfstat=80）把 st_size 改成 原值 + ksu_rc_len，闭环才成立。
+          #    （__NR_fstat=80）把 st_size 改成 原值 + ksu_rc_len，闭环才成立。
           if ! grep -q 'NOTE(thyme-4.19): 补 fstat 钩子' KernelSU-Next/kernel/hook/syscall_table_hook.c; then
             echo "::error::syscall_table_hook.c 缺 fstat 钩子 - st_size 不篡改，init 读不到注入的 rc"
             exit 1
           fi
-          if ! grep -q '{ __NR_newfstat, ksu_sth_fstat }' KernelSU-Next/kernel/hook/syscall_table_hook.c; then
+          if ! grep -q '{ __NR_fstat, ksu_sth_fstat }' KernelSU-Next/kernel/hook/syscall_table_hook.c; then
             echo "::error::fstat 钩子没有挂进 hooks[] 表"
             exit 1
           fi

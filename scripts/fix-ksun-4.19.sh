@@ -881,7 +881,7 @@ fi
 #   1. sys_read  kprobe       -> ksu_handle_sys_read()    替换 f_op 为代理
 #   2. sys_newfstat kretprobe -> sys_fstat_handler_post() 篡改 st_size += ksu_rc_len
 #   3. 代理 read_proxy        -> init 读到「假 EOF」时追加 rc
-# 其中第 2 步 hook 的是 __arm64_sys_newfstat（fstat, __NR_newfstat=80），
+# 其中第 2 步 hook 的是 __arm64_sys_newfstat（fstat, __NR_fstat=80），
 # 而不是 newfstatat。syscall-table 模式里 newfstatat 钩子只做 sucompat
 # （ksu_handle_stat 把 su 路径重定向到 sh），根本没有 fstat 的 st_size 篡改。
 #
@@ -891,7 +891,7 @@ fi
 #   但之后没有任何 read_proxy: append 日志 —— 因为 init 读到 58412 就停了。
 #   结果 ksud 开机阶段依然不执行，Zygisk Next 依然 "Could not connect to service!"。
 #
-# 修法：把 fstat（__NR_newfstat）也挂进 sys_call_table，在调完原 fstat 后
+# 修法：把 fstat（__NR_fstat）也挂进 sys_call_table，在调完原 fstat 后
 # 转调上游现成的 ksu_handle_newfstat_ret()，把 init.rc 的 st_size 改成
 # 原值 + ksu_rc_len + module_rc_len。ksu_handle_newfstat_ret() 内部第一行
 # 就是 is_init(current_cred()) 判断，非 init 进程开销可忽略。
@@ -924,15 +924,21 @@ else:
     s = s.replace(DECL_ANCHOR, DECL_NEW, 1)
 
     # --- 10.2 加 fstat 的 wrapper ---
+    # 注意：arm64 上 fstat 的用户态 syscall 宏是 __NR_fstat（=80），
+    # **不是** __NR_newfstat —— 后者是 x86 老名字，arm64 的
+    # asm-generic/unistd.h 里只定义了 __NR_fstat / __NR_fstat64
+    # （都等于 __NR3264_fstat=80）。内核符号才是 __arm64_sys_newfstat。
+    # 所以这里必须用 __NR_fstat，否则 #ifdef 分支在 arm64 上被整体编译掉，
+    # fstat 钩子一个都挂不上（真机实测还是 7/7 就是这个原因）。
     WRAP_ANCHOR = 'void __init ksu_syscall_table_hook_init(void)\n'
-    WRAP_NEW = ('#ifdef __NR_newfstat\n'
+    WRAP_NEW = ('#ifdef __NR_fstat\n'
                 '/* NOTE(thyme-4.19): 补 fstat 钩子，见文件头说明。\n'
                 ' * 先调原 fstat，再对 init 进程的 init.rc 篡改返回的 st_size，\n'
                 ' * 让 init 以为文件更大、继续读，从而触发 read_proxy 追加 rc。\n'
                 ' */\n'
                 'static long ksu_sth_fstat(const struct pt_regs *regs)\n'
                 '{\n'
-                '\tlong ret = ksu_sth_call_orig(__NR_newfstat, regs);\n'
+                '\tlong ret = ksu_sth_call_orig(__NR_fstat, regs);\n'
                 '\tif (ret == 0) {\n'
                 '\t\tunsigned int fd = (unsigned int)PT_REGS_PARM1(regs);\n'
                 '\t\tstruct stat __user *statbuf =\n'
@@ -951,8 +957,8 @@ else:
     # --- 10.3 挂进 hooks[] ---
     HOOK_ANCHOR = '\t} hooks[] = {\n'
     HOOK_NEW = (HOOK_ANCHOR +
-                '#ifdef __NR_newfstat\n'
-                '\t\t{ __NR_newfstat, ksu_sth_fstat },\n'
+                '#ifdef __NR_fstat\n'
+                '\t\t{ __NR_fstat, ksu_sth_fstat },\n'
                 '#endif\n')
     if HOOK_ANCHOR not in s:
         print("  [fix] ❌ syscall_table_hook.c: 找不到 hooks[] 锚点")

@@ -707,7 +707,7 @@ Android init 读 init.rc 用的是 libbase 的 `ReadFileToString`：先 `fstat(f
 `st_size`（58412 字节），再按这个大小去 `read`。**如果第 2 步不把 st_size 改大，
 init 读到 58412 字节就停了，`read_proxy` 的「读到 EOF 就追加」分支永远触发不到。**
 
-而 kprobe 模式 hook 的是 `__arm64_sys_newfstat`（`fstat`，`__NR_newfstat`=80），
+而 kprobe 模式 hook 的是 `__arm64_sys_newfstat`（`fstat`，`__NR_fstat`=80），
 **不是** `newfstatat`。syscall-table 模式的 `newfstatat` 钩子只做 sucompat
 （`ksu_handle_stat` 把 su 路径重定向到 sh），根本没有 fstat 的 st_size 篡改逻辑。
 所以上游这套 syscall-table 模式自始至终就没实现过完整的 rc 注入。
@@ -719,7 +719,7 @@ extern）：
 ```c
 static long ksu_sth_fstat(const struct pt_regs *regs)
 {
-	long ret = ksu_sth_call_orig(__NR_newfstat, regs);
+	long ret = ksu_sth_call_orig(__NR_fstat, regs);
 	if (ret == 0) {
 		unsigned int fd = (unsigned int)PT_REGS_PARM1(regs);
 		struct stat __user *statbuf = (struct stat __user *)PT_REGS_PARM2(regs);
@@ -731,6 +731,12 @@ static long ksu_sth_fstat(const struct pt_regs *regs)
 
 `ksu_handle_newfstat_ret()` 内部第一行就是 `is_init(current_cred())` 判断，非 init
 进程只多一次判断就返回，全局开销可忽略。
+
+> ⚠️ **注意宏名**：arm64 上 fstat 的用户态 syscall 宏是 `__NR_fstat`（=80），
+> **不是** `__NR_newfstat`（后者是 x86 老名字，arm64 的 `asm-generic/unistd.h` 里
+> 根本没有定义，只定义了 `__NR_fstat` / `__NR_fstat64`，都等于 `__NR3264_fstat`=80）。
+> 内核符号才是 `__arm64_sys_newfstat`。用错宏名会让 `#ifdef __NR_newfstat` 分支在
+> arm64 上被整体编译掉，fstat 钩子一个都挂不上——真机实测 `sth:` 还是 7/7 就是这个坑。
 
 修好后 `sth: 7/7` 会变成 **`sth: 8/8`**。闭环成功的标志是开机日志里出现：
 
