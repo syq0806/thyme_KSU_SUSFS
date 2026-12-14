@@ -1,0 +1,204 @@
+name: Build thyme kernel (KernelSU + SUSFS)
+
+# 小米10S (thyme) LineageOS 24 内核 + 官方 KernelSU v1.0.5 + SUSFS
+#
+# 关键设计：
+#   1. 内核源码钉死 commit 6b34d2476532 —— 设备当前正在跑这个 commit。
+#   2. 版本串钉死为 4.19.325-cip136-st20-perf-g6b34d2476532（用 .scmversion），
+#      与设备当前 /proc/version 完全一致，否则 vendor 模块（rmnet 等）vermagic 失配 → 无服务。
+#   3. 配置基底直接用设备实测的 /proc/config.gz（LineageOS 编译时那份），
+#      保证与 LineageOS 的 vendor 模块 ABI 一致。
+#   4. 打开 CONFIG_KPROBES，让 KernelSU 走 kprobe 钩子路径 —— 完全不需要
+#      手工修改内核源码（fs/exec.c / kernel/cred.c / fs/namei.c 等）。
+#
+# 产物：Image、dtbo、AnyKernel3 直刷包。
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_ref:
+        description: 内核源码 commit（必须与设备当前内核一致）
+        default: 6b34d24765327d746074c8e53b5ad0d24a51acc7
+      susfs_ref:
+        description: susfs4ksu commit（kernel-4.19 分支）
+        default: 001e699
+      release:
+        description: 发布 GitHub Release
+        type: boolean
+        default: true
+
+env:
+  KERNEL_REPO: https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git
+  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz
+  # 设备实测 /proc/version
+  EXPECT_RELEASE: 4.19.325-cip136-st20-perf-g6b34d2476532
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: "💾 Free disk space"
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: "📦 Install host deps"
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq bc bison flex libssl-dev libelf-dev dwarves cpio lz4 zip unzip python3 rsync git curl
+
+      - name: "🌲 Clone kernel at pinned commit"
+        run: |
+          set -euo pipefail
+          ref="${{ inputs.kernel_ref }}"
+          mkdir -p kernel && cd kernel
+          git init -q
+          git remote add origin "$KERNEL_REPO"
+          n=0
+          until git fetch --depth 1 origin "$ref"; do
+            n=$((n+1)); [ "$n" -ge 4 ] && break; echo "fetch retry $n"; sleep 10
+          done
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
+          echo "KERNEL_SHA=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+
+      - name: "🔧 Fetch clang r383902"
+        run: |
+          set -euo pipefail
+          mkdir -p clang && curl -fsSL --retry 5 --retry-delay 5 "$CLANG_URL" | tar -xz -C clang
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+          clang/bin/clang --version | head -2
+
+      - name: "🌿 Fetch SUSFS (kernel-4.19)"
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch kernel-4.19 "$SUSFS_REPO" susfs4ksu
+          cd susfs4ksu
+          git log --oneline -1
+          echo "SUSFS_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          test -f kernel_patches/50_add_susfs_in_kernel-4.19.patch
+          test -f kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch
+
+      - name: "🔗 Integrate KernelSU v1.0.5 + SUSFS"
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          bash "$GITHUB_WORKSPACE/scripts/integrate.sh" "$PWD" "$GITHUB_WORKSPACE/susfs4ksu"
+
+      - name: "⚙️ Prepare config"
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export ARCH=arm64 SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+                 CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 CC=clang HOSTCC=clang
+          mkdir -p out
+
+          # 版本串钉死：setlocalversion 优先读 .scmversion，直接短路整个 scm_version 逻辑，
+          # 集成补丁造成的 dirty 状态不会追加 "-dirty"。
+          echo "-g6b34d2476532" > .scmversion
+
+          # 配置基底 = 设备实测 /proc/config.gz（LineageOS 编译时那份），保证 vendor 模块 ABI 一致
+          cp "$GITHUB_WORKSPACE/configs/thyme-los24.config" out/.config
+
+          # 叠加 KSU/SUSFS 配置片段
+          ARCH=arm64 scripts/kconfig/merge_config.sh -m -O "$PWD/out" "$PWD/out/.config" \
+            "$GITHUB_WORKSPACE/configs/ksu-susfs.config"
+
+          # 打开 KPROBES：让 KernelSU 走 kprobe 钩子路径，无需改内核源码
+          ./scripts/config --file out/.config -e KPROBES
+          ./scripts/config --file out/.config -e KPROBE_EVENTS
+          ./scripts/config --file out/.config -e HAVE_KPROBES
+
+          # 让 Kconfig 真正求值（merge_config.sh -m 只做文本合并）
+          make -s O=out olddefconfig
+
+          echo "--- 关键配置 ---"
+          grep -E '^CONFIG_(KSU|KSU_SUSFS|KPROBES|KPROBE_EVENTS|HAVE_KPROBES)=' out/.config | sort
+          grep -q '^CONFIG_KSU=y'          out/.config || { echo "::error::CONFIG_KSU 未启用"; exit 1; }
+          grep -q '^CONFIG_KSU_SUSFS=y'   out/.config || { echo "::error::CONFIG_KSU_SUSFS 未启用"; exit 1; }
+          grep -q '^CONFIG_KPROBES=y'     out/.config || { echo "::error::CONFIG_KPROBES 未启用"; exit 1; }
+
+          echo "--- 版本串自检 ---"
+          rel=$(make -s O=out kernelrelease)
+          echo "kernelrelease = $rel"
+          [ "$rel" = "$EXPECT_RELEASE" ] || { echo "::error::版本串不符：期望 $EXPECT_RELEASE，实际 $rel"; exit 1; }
+
+      - name: "🏗️ Build kernel"
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
+          export ARCH=arm64 SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+                 CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 CC=clang HOSTCC=clang
+          M="make O=out -j$(nproc)"
+          $M Image 2>&1 | tail -40
+          # dtbo 单独构建，失败不致命（我们不刷 dtbo，只作对比用）
+          make O=out dtbo 2>&1 | tail -10 || echo "::warning::dtbo 构建失败（非致命）"
+
+          echo "--- 产物 ---"
+          ls -lh out/arch/arm64/boot/Image
+          out/arch/arm64/boot/Image > /dev/null
+
+          echo "--- 内核内嵌版本串 ---"
+          strings out/arch/arm64/boot/Image | grep -m1 -E '^Linux version [0-9]+\.[0-9]+'
+          ours=$(cat out/include/config/kernel.release)
+          echo "built=$ours target=$EXPECT_RELEASE"
+          [ "$ours" = "$EXPECT_RELEASE" ] || { echo "::error::版本串不符，vendor 模块会加载失败"; exit 1; }
+
+          echo "--- KSU/SUSFS 特征 ---"
+          for s in ksu_kprobe_init ksu_handle_prctl susfs_sus_path susfs_sus_mount; do
+            printf "  %-22s %s\n" "$s" "$(strings out/arch/arm64/boot/Image | grep -c "$s")"
+          done
+
+      - name: "📦 Package AnyKernel3"
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/osm0sis/AnyKernel3 ak3
+          rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk ak3/README.md
+          sed -i \
+            -e "s|^kernel.string=.*|kernel.string=thyme LineageOS 24 KernelSU+SUSFS|" \
+            -e 's/^do.devicecheck=.*/do.devicecheck=1/' \
+            -e 's/^device.name1=.*/device.name1=thyme/' \
+            -e 's/^device.name2=.*/device.name2=/' -e 's/^device.name3=.*/device.name3=/' \
+            -e 's/^device.name4=.*/device.name4=/' -e 's/^device.name5=.*/device.name5=/' \
+            -e 's/^supported.versions=.*/supported.versions=/' \
+            -e 's|^BLOCK=.*|BLOCK=boot;|' -e 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/' \
+            ak3/anykernel.sh
+          gzip -9 -c kernel/out/arch/arm64/boot/Image > ak3/Image.gz
+          (cd ak3 && zip -q -r9 "../AK3_thyme_KSU_SUSFS.zip" .)
+          mkdir -p out
+          cp AK3_thyme_KSU_SUSFS.zip out/
+          cp kernel/out/arch/arm64/boot/Image out/
+          ls -lh out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: thyme-ksu-susfs-${{ github.run_number }}
+          path: out/
+
+      - name: "🏷️ Release"
+        if: ${{ inputs.release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="thyme-ksu-susfs-${{ github.run_number }}"
+          gh release create "$tag" out/AK3_thyme_KSU_SUSFS.zip out/Image \
+            --title "$tag" --notes "device: Xiaomi Mi 10S (thyme)
+          kernel source: $KERNEL_SHA
+          kernel release: $EXPECT_RELEASE
+          SUSFS: $SUSFS_SHA
+          KernelSU: v1.0.5
+
+          刷入二选一：
+            recovery 刷 AK3_thyme_KSU_SUSFS.zip
+            或 fastboot flash boot <重打包的 boot.img>
+
+          注意：kernel release 必须与手机 /proc/version 一致，否则 vendor 模块加载失败。"
