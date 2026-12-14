@@ -23,8 +23,14 @@ NOMOUNT="${2:?用法: integrate.sh <内核源码目录> <nomount 目录> [susfs4
 SUSFS="${3:-}"
 
 KSU_REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"
-# 与一加11 (crDroid13_KSUN_SUSFS) 相同的 commit：KSUN v3.4.2
-KSU_COMMIT="c0f28980a3179a3b87f444c64058de733d8af705"
+# KernelSU-Next 的 legacy 分支：专为「非 GKI / 老内核」准备，
+# 提供 CONFIG_KSU_SYSCALL_TABLE_HOOK（直接 patch sys_call_table），
+# 官方说明：Intended for non-GKI kernels ... Requires kernel >= 4.17
+# 注意：legacy 分支只有 kernel/ 与 uapi/，没有 manager 与 CI，
+# manager 需从 dev 分支的 Release 取（版本号与 legacy 编译产物对齐，见 README）。
+KSU_COMMIT="${KSUN_REF:-e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a}"
+# legacy 分支的 KSU 版本 = 30000 + commit_count + 289
+KSU_VERSION_OFFSET=289
 NOMOUNT_COMMIT="0824fe86a1c105cdf4a120b9263e00ef619a14a1"
 
 info() { echo "  [thyme] $*"; }
@@ -33,15 +39,17 @@ die() { echo "::error::$*" >&2; exit 1; }
 cd "$KTREE"
 
 # ================= 1. KernelSU-Next =================
-info "克隆 KernelSU-Next @ $KSU_COMMIT"
+info "克隆 KernelSU-Next (legacy) @ $KSU_COMMIT"
 rm -rf KernelSU-Next drivers/kernelsu
-git clone --filter=blob:none --no-checkout "$KSU_REPO" KernelSU-Next
+# 用 --filter=blob:none 保留完整历史（KSUN 版本号由 commit_count 推导），
+# 同时不下载 blob，节省时间和空间
+git clone --filter=blob:none "$KSU_REPO" KernelSU-Next
 git -C KernelSU-Next checkout --detach "$KSU_COMMIT"
 KSU_ACTUAL=$(git -C KernelSU-Next rev-parse HEAD)
 [ "$KSU_ACTUAL" = "$KSU_COMMIT" ] || die "KSUN commit 不符: $KSU_ACTUAL"
 KSU_COUNT=$(git -C KernelSU-Next rev-list --count HEAD)
 info "  KSUN HEAD: $(git -C KernelSU-Next log --oneline -1)"
-info "  KSUN version: $((30000 + KSU_COUNT))"
+info "  KSUN version: $((30000 + KSU_COUNT + KSU_VERSION_OFFSET))"
 
 # setup.sh 等价动作：软链 + Makefile + Kconfig
 ln -sfn ../KernelSU-Next/kernel drivers/kernelsu
@@ -50,6 +58,12 @@ grep -q 'obj-$(CONFIG_KSU) += kernelsu/' drivers/Makefile || \
 grep -q 'source "drivers/kernelsu/Kconfig"' drivers/Kconfig || \
   sed -i '/endmenu/i\source "drivers/kernelsu/Kconfig"' drivers/Kconfig
 [ -L drivers/kernelsu ] || die "drivers/kernelsu 软链缺失"
+
+# ================= 1b. 4.19 兼容性修补 =================
+# KSUN legacy 面向 4.17+ 的老内核，但没考虑「4.19 已 backport 5.8 特性」的情况，
+# 需要针对本机内核做少量打补丁，详见 scripts/fix-ksun-4.19.sh。
+info "应用 KSUN legacy 的 4.19 兼容性修补"
+bash "$(dirname "$0")/fix-ksun-4.19.sh" "$KTREE"
 
 # ================= 2. NoMount（built-in VFS 子系统） =================
 info "集成 NoMount（maxsteeel/nomount）"
@@ -103,9 +117,11 @@ fi
 [ -L drivers/kernelsu ] || die "drivers/kernelsu 软链缺失"
 [ -L fs/nomount ] || die "fs/nomount 软链缺失"
 
-# kprobe 钩子路径可用性自检（KSUN 走 kprobe，无需改内核源码）
-for sym in __arm64_sys_prctl __arm64_sys_execve __arm64_sys_faccessat __arm64_sys_newfstatat; do
-  grep -rq "$sym" KernelSU-Next/kernel/hook/ \
-    || die "KSUN 缺少 $sym 的 kprobe 钩子定义"
-done
-info "✅ 集成完成：KernelSU-Next + NoMount"
+# hook 模式自检：legacy 分支用 syscall table hook（4.19 非 GKI 专用）
+grep -q 'config KSU_SYSCALL_TABLE_HOOK' KernelSU-Next/kernel/Kconfig \
+  || die "KSUN legacy 分支缺少 KSU_SYSCALL_TABLE_HOOK 选项"
+grep -rq 'sys_call_table' KernelSU-Next/kernel/hook/ \
+  || die "KSUN legacy 分支缺少 sys_call_table patch 实现"
+grep -q 'config KSU_MANUAL_HOOK' KernelSU-Next/kernel/Kconfig \
+  || die "KSUN legacy 分支缺少 KSU_MANUAL_HOOK 选项（用于关闭手动 hook）"
+info "✅ 集成完成：KernelSU-Next(legacy, syscall-table hook) + NoMount"

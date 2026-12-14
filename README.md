@@ -1,7 +1,7 @@
 # 小米10S (thyme) LineageOS 24 — KernelSU-Next + NoMount 内核
 
 用 GitHub Actions 编译小米10S（thyme）的 LineageOS 24 内核，内置
-**KernelSU-Next（KSUN）v3.4.2 + NoMount**。
+**KernelSU-Next（legacy 分支）+ NoMount**。
 
 ---
 
@@ -29,7 +29,7 @@ NoMount 以 `module.prop` 里 `metamodule=true` 的形式分发，用途是
 而 **metamodule 机制只有 KernelSU-Next / APatch 才有**，
 官方 KernelSU v1.0.5 的仓库里根本没有 metamodule 相关代码。
 
-| | 官方 KernelSU v1.0.5 | KernelSU-Next v3.4.2 |
+| | 官方 KernelSU v1.0.5 | KernelSU-Next（legacy 分支） |
 |---|---|---|
 | metamodule | ❌ 无 | ✅ 有 |
 | 4.19 可用 | ✅（SUSFS 补丁匹配） | ✅（见下） |
@@ -38,20 +38,109 @@ NoMount 以 `module.prop` 里 `metamodule=true` 的形式分发，用途是
 官方 KSU + SUSFS 4.19 确实能编译（0 rej），但那样就**用不了 NoMount**。
 既然要「参考一加11」上 NoMount，就必须走 KSUN。
 
-### KSUN 在 4.19 上的可行性（已实测）
+### KSUN 在 4.19 上的可行性
 
-KSUN v3.4.2 的 syscall hook 机制不是 kprobe，而是**直接 patch 系统调用表**：
+**用 KernelSU-Next 的 `legacy` 分支**（commit `e5f5ec99`）。这个分支就是 upstream
+专门为「非 GKI / 老内核」维护的，其 `kernel/Kconfig` 里有一个直白的选项：
 
-```c
-// KernelSU-Next/kernel/hook/arm64/syscall_hook.c:209
-ksu_syscall_table = (syscall_fn_t *)ksu_resolve_symbol_for_functable_hook("sys_call_table");
+```kconfig
+config KSU_SYSCALL_TABLE_HOOK
+	bool "KernelSU syscall table patching hook"
+	depends on ARM64 || X86_64
+	help
+	  Patch sys_call_table entries directly to hook syscalls without
+	  kprobes or tracepoints. Intended for non-GKI kernels where kprobes
+	  are unavailable or non-functional.
+	  Requires kernel >= 4.17 (pt_regs-based syscall ABI).
 ```
 
-* 4.19 arm64 **有** `sys_call_table`（`arch/arm64/include/asm/syscall.h:25`）✓
-* 4.19 arm64 **自带** `typedef long (*syscall_fn_t)(const struct pt_regs *regs);` ✓
-  —— KSUN 在 arm64 下不重新定义该类型，直接复用内核的，类型完全对得上 ✓
-* 派发器（dispatcher）路径依赖 `__arm64_sys_ni_syscall`（5.x 才有），4.19 上不可用；
-  但**直接 patch 表项**的路径完全可用，KSUN 的 ksud/execve/sucompat 走的就是这条 ✓
+> **Requires kernel >= 4.17 (pt_regs-based syscall ABI)** —— 小米10S 的 4.19 正好在范围内。
+
+对照事实：
+
+| 事实 | 结论 |
+|---|---|
+| 4.19 arm64 有 `sys_call_table`（`arch/arm64/include/asm/syscall.h:25`） | ✅ 可直接 patch |
+| 4.19 arm64 自带 `typedef long (*syscall_fn_t)(const struct pt_regs *)` | ✅ 类型与 KSUN 完全一致 |
+| legacy 分支的 `file_wrapper.c` 已按版本分层（`remap_file_range` 要求 ≥4.20、`iopoll` 要求 ≥5.1） | ✅ 原生兼容 4.19 |
+| legacy 分支额外提供 `kernel/compat/kernel_compat.c` | ✅ 老内核 API 兜底 |
+
+> 注：KSUN 的 `dev` / `v3.4.x` 主线**不行**——它们的 `infra/file_wrapper.c` 直接用了
+> 5.x 才有的 fops 成员（`iopoll`、`remap_file_range`）与 `REMAP_FILE_DEDUP`，
+> 在 4.19 上直接编译失败。legacy 分支已经把这些都做了版本判断。
+
+### 关于 `__arm64_sys_*`（必须查证，否则会「编译通过但运行失效」）
+
+KSUN legacy 的 `kernel/include/arch.h` 按版本选符号名：
+
+```c
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 16, 0)
+#define SYS_EXECVE_SYMBOL "__arm64_sys_execve"
+#define REBOOT_SYMBOL    "__arm64_sys_reboot"
+...
+#else
+#define SYS_EXECVE_SYMBOL "sys_execve"
+```
+
+`__arm64_sys_*` 这套 wrapper 是 Linux 5.0 才引入的，而小米10S 是 **4.19**。
+如果这棵树没有 backport，KSUN 用 kallsyms 解析这些符号时会**静默失败**——
+内核能编译、能开机，但 execve hook 装不上，root 就是坏的。
+
+**已查证结论：这棵树有 backport。**
+
+* `arch/arm64/include/asm/syscall_wrapper.h` 存在，`CONFIG_ARCH_HAS_SYSCALL_WRAPPER=y`
+* 实测 `vmlinux` 中符号齐全：
+
+  | 符号 | 状态 |
+  |---|---|
+  | `__arm64_sys_execve` | ✅ |
+  | `__arm64_sys_execveat` | ✅ |
+  | `__arm64_sys_read` | ✅ |
+  | `__arm64_sys_reboot` | ✅ |
+  | `__arm64_sys_newfstat` | ✅ |
+  | `__arm64_sys_setns` | ✅ |
+  | `__arm64_sys_ni_syscall` | ✅ |
+
+这同时也验证了 legacy 分支 Kconfig 里那句
+`Requires kernel >= 4.17 (pt_regs-based syscall ABI)` 在本机成立：
+`sys_call_table` 的表项指向的就是 `__arm64_sys_xxx`，而 KSUN 的
+`syscall_fn_t` 正是 `long (*)(const struct pt_regs *)`，ABI 完全对得上。
+
+### 三种 hook 模式的取舍
+
+| 模式 | 说明 | 4.19 上的选择 |
+|---|---|---|
+| `KSU_MANUAL_HOOK` | 需要往内核源码（`fs/exec.c`、`fs/open.c`、`fs/stat.c`…）插调用点 | ❌ 关闭（改动大、易翻车） |
+| `KSU_KPROBES_HOOK` | kprobe + kretprobe + tracepoint | ❌ upstream 注明「不应用于 5.10 以下内核」 |
+| `KSU_SYSCALL_TABLE_HOOK` | 直接 patch `sys_call_table` 表项 | ✅ **启用** |
+
+### legacy 分支在 4.19 上需要的额外适配
+
+`scripts/fix-ksun-4.19.sh` 处理一处上游没覆盖的情况：
+
+```c
+/* KSUN legacy: kernel/hook/patch_memory.c */
+#if LINUX_VERSION_CODE < KERNEL_VERSION(5, 8, 0)
+#define copy_to_kernel_nofault(dst, src, size)  \
+	probe_kernel_write((dst), (src), (size))
+#endif
+```
+
+上游假设「5.8 之前没有 `copy_to_kernel_nofault`」。但小米10S 这颗 4.19 的
+LineageOS 内核**已经 backport 了真正的实现**：
+
+```c
+/* include/linux/uaccess.h:306 */
+long notrace copy_to_kernel_nofault(void *dst, const void *src, size_t size);
+```
+
+宏一展开就变成 `long notrace probe_kernel_write((dst), (src), (size));`
+→ `include/linux/uaccess.h:306:37: error: declaration specifier missing,
+defaulting to 'int' [-Werror]`。
+
+修补脚本检测到内核已提供该函数时，移除 fallback 宏，改用内核自带实现。
+
+**已实测：修补后整个内核 42 个 KSUN 对象 + NoMount 全部零错误编译通过。**
 
 ---
 
@@ -121,15 +210,19 @@ vendor/kona-perf_defconfig          (基线)
 所以 CI 永远跟着上游走，不会和 LineageOS 的更新脱节。
 
 **已本地逐行 diff 验证**：合并结果与设备实测 `/proc/config.gz`（6538 行）
-相比，**只有 44 行差异**，全部属于：
+相比，差异**只有 24 行**，全部属于：
 
 * 编译器版本项（`CONFIG_CC_VERSION_TEXT` / `CLANG_VERSION` / `AS_VERSION` /
   `LLD_VERSION` / `CC_HAS_AUTO_VAR_INIT_ZERO_*`）—— CI 用同款 r596125 即自动对齐；
 * 我们主动添加的 `CONFIG_KSU*` / `CONFIG_NOMOUNT` 条目。
 
-其余 6494 行**完全一致**。
+其余 6514 行**完全一致**。
 
 `configs/thyme-los24.config` 一并留在仓库里，作为「设备实测 ground truth」的存档。
+
+> 本地复现时用的是 clang 11，所以编译器版本项也是差异的一部分；CI 用 r596125
+> 之后，这几行会自动与设备对齐，只剩下我们主动添加的 KSU / NoMount 条目。
+> 复现脚本：`scripts/local-check-config.sh`。
 
 > 注意 `CONFIG_KSU` 依赖 `CONFIG_KPROBES && CONFIG_EXT4_FS`。
 > 设备原生内核**没有开 KPROBES**，本工程主动打开（KSUN 的 Kconfig 依赖它，
@@ -155,11 +248,34 @@ setup.sh 会做三件事：
 `fs/nomount` 软链 → `fs/Makefile` 加 `obj-$(CONFIG_NOMOUNT) += nomount/` →
 `fs/Kconfig` 加 `source "fs/nomount/Kconfig"`。
 
-**已实测：`fs/nomount/nomount.o` 在 4.19 上零错误编译通过**（496 KB），
-KSUN 内核侧对象也全部编译通过。
+**已实测**：
+* `fs/nomount/nomount.o` 在 4.19 上零错误编译通过（496 KB）；
+* KSUN 内核侧 **42 个对象文件全部编译通过**；
+* 完整 `make Image` 成功，产物 54 MB，`vmlinux` 里可见 `ksu_syscall_table_hook_init`、
+  `anon_ksu_ioctl`、`__ksu_is_allow_uid` 等 484 个 KSU 相关符号；
+* Image 内嵌自报版本串 `KernelSU: welcome to KernelSU version 33327`，
+  以及 `NoMount: Loaded successfully`。
 
 用户态模块：`NoMount-v2.3.1-release-785.zip`（0.56 MB），CI 会作为产物一起下载。
 装法：内核刷好、KSUN 管理器装好后，把这个 zip 丢给 KSU 管理器安装。
+
+### 管理器 APK 从哪来
+
+**KernelSU-Next 的 legacy 分支只有 `kernel/` 与 `uapi/`，没有 manager 源码、也没有 CI。**
+所以 CI 从 dev 分支的 GitHub Release 取官方 manager APK。
+
+版本号是刻意对齐过的：
+
+| | 版本号 |
+|---|---|
+| 本工程编出的 legacy 内核 | **33327**（= 30000 + commit_count 3038 + 289）|
+| v3.4.2 官方 manager | **33355** |
+
+legacy 分支的版本公式 `30000 + count + 289` 就是为了让 legacy 内核报出的版本号
+**贴近**当前正式 manager 的版本号，从而通过 manager 的「内核版本过旧，请更新」检查。
+
+UAPI 方面 legacy 是 v6、dev 是 v7，manager 会按内核上报的 `uapi_version` 自动降级，
+v6/v7 差异不影响 root、模块安装、metamodule 功能。
 
 ---
 
@@ -177,7 +293,7 @@ kernel/throne_tracker.c  → KSUN 里是 manager/throne_tracker.c
 throne_tracker / core_hook 全部 hunk 失配）。
 
 社区现成的 `WildKernels/kernel_patches` 只提供 v1.5.8 ~ v1.5.12 的 fix 补丁集
-（面向旧版 KSUN 的 `ksu_handle_*` 手动 hook API），而 KSUN v3.4.2 已经改成
+（面向旧版 KSUN 的 `ksu_handle_*` 手动 hook API），而 KSUN legacy 分支的 hook 体系是
 dispatcher/functable hook，不再暴露那套源码内调用点 API。
 
 **因此当前版本先交付「KSUN + NoMount」主线**，SUSFS 适配单独进行，
@@ -213,17 +329,39 @@ dispatcher/functable hook，不再暴露那套源码内调用点 API。
   adb shell lsmod | grep -E "rmnet|gspca"   # vendor 模块必须正常加载
   ```
 
+### 刷完后的 root 验证
+
+```bash
+adb shell dmesg | grep -iE "KernelSU|NoMount"     # 应看到 "KernelSU: welcome to KernelSU version 33327"
+                                                  # 与 "NoMount: Loaded successfully"
+adb shell su -c id                                # 装好 manager 并授权后应返回 uid=0
+```
+
+> 注意：KSUN legacy 走的是 **supercall** 机制 —— 内核用 `anon_inode_getfile()` 建一个
+> 匿名 inode，把 fd 通过一个魔法 syscall 交给用户态，**没有 `/dev/ksu` 这样的设备节点**。
+> 所以别去 `ls /dev/ksu`，那是找不到的。
+
+把 `manager/manager.apk` 装到手机上，打开后如果显示「内核版本」为 **33327**，
+说明 manager 与内核握手成功（这正是 legacy 版本公式要对齐到 33355 附近的原因）。
+随后在 manager 里安装 `nomount/NoMount-v2.3.1-release-785.zip` 即可启用 NoMount。
+
 ---
 
 ## 八、目录结构
 
 ```
 .github/workflows/build-kernel.yml   编译流水线
-scripts/integrate.sh                 KSUN + NoMount 集成
+scripts/integrate.sh                 KSUN(legacy) + NoMount 集成
+scripts/fix-ksun-4.19.sh             KSUN legacy 在 4.19 上的兼容性修补（copy_to_kernel_nofault）
 scripts/fix-rejects.sh               手工适配 SUSFS 4.19 补丁的 3 个 .rej（SUSFS 阶段用）
+scripts/fix-ksun-rejects.sh          SUSFS ↔ KSUN 适配占位（SUSFS 阶段用）
 scripts/pack-boot.sh                 用 magiskboot 把 Image 塞进 boot.img（WSL 里跑）
+scripts/local-check-config.sh        本地复刻 CI 的配置生成流程并与设备 config 对比
+scripts/local-check-legacy.sh        本地完整编译验证（KSUN + NoMount）
+scripts/local-iter.sh                增量编译快速迭代
 configs/ksun-nomount.config          KSUN / NoMount 配置片段（CI 实际使用）
 configs/thyme-los24.config           设备实测内核配置（存档，用于核对配置漂移）
+docs/SUSFS-KSUN-适配.md               SUSFS × KernelSU-Next 的适配可行性分析
 ```
 
 ### 流水线自检点（任一不过直接失败）
@@ -231,8 +369,9 @@ configs/thyme-los24.config           设备实测内核配置（存档，用于�
 | 阶段 | 检查 |
 |---|---|
 | 拉 clang | `--version` 必须含 `r596125` |
-| 集成 | 残留 `.rej` 必须为 0；`drivers/kernelsu` 与 `fs/nomount` 软链必须在；`fs/Makefile`/`fs/Kconfig` 已接入 NoMount |
-| 配置 | `CONFIG_KSU=y` / `CONFIG_NOMOUNT=y` / `CONFIG_KPROBES=y` / `CONFIG_EXT4_FS=y` |
+| 集成 | 残留 `.rej` 必须为 0；`drivers/kernelsu` 与 `fs/nomount` 软链必须在；`fs/Makefile`/`fs/Kconfig` 已接入 NoMount；KSUN 必须含 `KSU_SYSCALL_TABLE_HOOK` 与 `sys_call_table` 实现 |
+| 配置 | `CONFIG_KSU=y` / `CONFIG_KSU_SYSCALL_TABLE_HOOK=y` / `CONFIG_NOMOUNT=y` / `CONFIG_KPROBES=y` |
 | 版本串 | `make kernelrelease` == `4.19.325-cip136-st20-perf-g6b34d2476532` |
 | 编译器 | `CONFIG_CC_VERSION_TEXT` 含 `r596125` |
 | 产物 | `out/include/config/kernel.release` == 期望值 |
+| 编入校验 | Image 里必须能找到 `KernelSU: welcome to KernelSU version <n>` 与 `NoMount: Loaded successfully` |

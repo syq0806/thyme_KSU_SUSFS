@@ -1,6 +1,6 @@
 name: Build thyme kernel (KernelSU-Next + NoMount)
 
-# 小米10S (thyme) LineageOS 24 内核 + KernelSU-Next v3.4.2 + NoMount
+# 小米10S (thyme) LineageOS 24 内核 + KernelSU-Next(legacy) + NoMount
 #
 # 关键设计：
 #   1. 内核源码钉死 commit 6b34d2476532 —— 设备当前正在跑这个 commit。
@@ -12,8 +12,11 @@ name: Build thyme kernel (KernelSU-Next + NoMount)
 #      （已逐行 diff 验证：与设备实测 /proc/config.gz 仅差编译器版本项）
 #   4. 编译器固定用官方同款 clang r596125 —— CONFIG_MODVERSIONS 的符号 CRC
 #      必须与 LineageOS 官方编译的 vendor 模块对得上，否则模块加载失败。
-#   5. 打开 CONFIG_KPROBES，让 KernelSU-Next 走 kprobe 钩子路径 —— 完全不需要
-#      手工修改内核源码（fs/exec.c / kernel/cred.c / fs/namei.c 等）。
+#   5. KernelSU-Next 走 **legacy 分支**（专为非 GKI / 老内核准备）：
+#      - dev 主线的 v3.4.x 使用 5.x 的 fops API（remap_file_range / iopoll），4.19 编译不过；
+#      - legacy 分支提供 CONFIG_KSU_SYSCALL_TABLE_HOOK，直接 patch sys_call_table，
+#        4.19 arm64 正好有 sys_call_table，且不需要改 fs/exec.c 等源码。
+#      - 4.19 专项适配见 scripts/fix-ksun-4.19.sh。
 #   6. NoMount（maxsteeel/nomount）以 built-in 方式编入内核：4.19 无预编译 LKM。
 #
 # 产物：Image、dtbo、AnyKernel3 直刷包、KSUN manager APK、NoMount 用户态模块。
@@ -25,8 +28,8 @@ on:
         description: 内核源码 commit（必须与设备当前内核一致）
         default: 6b34d24765327d746074c8e53b5ad0d24a51acc7
       ksun_ref:
-        description: KernelSU-Next commit（KSUN v3.4.2）
-        default: c0f28980a3179a3b87f444c64058de733d8af705
+        description: KernelSU-Next commit（legacy 分支，4.19 非 GKI 专用）
+        default: e5f5ec998de88b9fc43c62cff8f7ae12d3f4800a
       nomount_ref:
         description: NoMount (maxsteeel/nomount) commit
         default: 0824fe86a1c105cdf4a120b9263e00ef619a14a1
@@ -108,11 +111,17 @@ jobs:
 
       - name: "🔗 Integrate KernelSU-Next + NoMount"
         working-directory: kernel
+        env:
+          KSUN_REF: ${{ inputs.ksun_ref }}
         run: |
           set -euo pipefail
           bash "$GITHUB_WORKSPACE/scripts/integrate.sh" \
             "$PWD" "$GITHUB_WORKSPACE/nomount"
           echo "KSUN_SHA=$(git -C KernelSU-Next rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          # legacy 分支的 KSU 版本 = 30000 + commit_count + 289
+          count=$(git -C KernelSU-Next rev-list --count HEAD)
+          echo "KSUN_VERSION=$((30000 + count + 289))" >> "$GITHUB_ENV"
+          echo "KSUN_VERSION=$((30000 + count + 289))"
 
       - name: "⚙️ Prepare config"
         working-directory: kernel
@@ -141,11 +150,11 @@ jobs:
           make -s O=out olddefconfig
 
           echo "--- 关键配置 ---"
-          grep -E '^CONFIG_(KSU|KSU_DEBUG|NOMOUNT|KPROBES|KPROBE_EVENTS|KEYS)=' out/.config | sort
-          grep -q '^CONFIG_KSU=y'       out/.config || { echo "::error::CONFIG_KSU 未启用"; exit 1; }
-          grep -q '^CONFIG_NOMOUNT=y'   out/.config || { echo "::error::CONFIG_NOMOUNT 未启用"; exit 1; }
-          grep -q '^CONFIG_KPROBES=y'   out/.config || { echo "::error::CONFIG_KPROBES 未启用"; exit 1; }
-          grep -q '^CONFIG_EXT4_FS=y'   out/.config || { echo "::error::CONFIG_EXT4_FS 未启用（CONFIG_KSU 依赖它）"; exit 1; }
+          grep -E '^CONFIG_(KSU|KSU_DEBUG|KSU_MANUAL_HOOK|KSU_SYSCALL_TABLE_HOOK|KSU_KPROBES_HOOK|NOMOUNT|KPROBES|KPROBE_EVENTS|KRETPROBES|KEYS)=' out/.config | sort
+          grep -q '^CONFIG_KSU=y'                    out/.config || { echo "::error::CONFIG_KSU 未启用"; exit 1; }
+          grep -q '^CONFIG_KSU_SYSCALL_TABLE_HOOK=y'  out/.config || { echo "::error::CONFIG_KSU_SYSCALL_TABLE_HOOK 未启用（4.19 必须用它）"; exit 1; }
+          grep -q '^CONFIG_NOMOUNT=y'                out/.config || { echo "::error::CONFIG_NOMOUNT 未启用"; exit 1; }
+          grep -q '^CONFIG_KPROBES=y'                out/.config || { echo "::error::CONFIG_KPROBES 未启用"; exit 1; }
 
           echo "--- 版本串自检 ---"
           rel=$(make -s O=out kernelrelease)
@@ -184,40 +193,63 @@ jobs:
           echo "built=$ours target=$EXPECT_RELEASE"
           [ "$ours" = "$EXPECT_RELEASE" ] || { echo "::error::版本串不符，vendor 模块会加载失败"; exit 1; }
 
-          echo "--- KSUN / NoMount 特征 ---"
-          for s in ksu_handle_prctl ksu_allow_gate nomount_susfs; do
-            printf "  %-22s %s\n" "$s" "$(strings out/arch/arm64/boot/Image | grep -c "$s")"
-          done
-          grep -c "NoMount" build.log || true
+          echo "--- KSUN / NoMount 特征（硬校验）---"
+          img=out/arch/arm64/boot/Image
+          # KernelSU-Next legacy 的内核自报版本串
+          strings $img | grep -qE 'KernelSU: welcome to KernelSU version [0-9]+' \
+            || { echo "::error::Image 中找不到 KernelSU 版本串，KSUN 未编入"; exit 1; }
+          strings $img | grep -m1 -E 'KernelSU: welcome to KernelSU version [0-9]+'
+          # NoMount 的 init 日志串
+          strings $img | grep -q 'NoMount: Loaded successfully' \
+            || { echo "::error::Image 中找不到 NoMount 特征，NoMount 未编入"; exit 1; }
+          echo "  ✅ KSUN + NoMount 均已编入 Image"
 
-      - name: "📱 Fetch matching KernelSU-Next manager APK"
+      - name: "📱 Fetch KernelSU-Next manager APK"
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
           mkdir -p out/manager
-          KSUN_FULL_SHA=$(git -C kernel/KernelSU-Next rev-parse HEAD)
-          count=$(git -C kernel/KernelSU-Next rev-list --count HEAD)
-          ksuver=$((30000 + count))
-          echo "KSUN version = $ksuver (commit $KSUN_FULL_SHA)"
+          echo "KSUN kernel version = ${KSUN_VERSION:-?}（legacy = 30000 + commit_count + 289）"
 
-          run_id=$(gh api --method GET \
-            "repos/KernelSU-Next/KernelSU-Next/actions/workflows/build-manager-ci.yml/runs" \
-            -f per_page=100 -f head_sha="$KSUN_FULL_SHA" \
-            --jq '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty' 2>/dev/null || true)
-          if [ -z "$run_id" ]; then
-            echo "::warning::未找到 KSUN $KSUN_FULL_SHA 对应的 manager CI run，跳过 manager APK"
+          # KernelSU-Next 的 legacy 分支只有 kernel/ 与 uapi/，没有 manager 源码与 CI，
+          # 所以 manager 从 dev 分支的 Release 取。
+          # legacy 分支的版本号是刻意对齐过的：内核报 33327，而 v3.4.2 manager 是 33355，
+          # manager 的「内核版本过旧」检查能通过。
+          rel=$(gh api repos/KernelSU-Next/KernelSU-Next/releases/latest \
+                --jq '.tag_name' 2>/dev/null || echo "")
+          if [ -z "$rel" ]; then
+            echo "::warning::取不到 latest release，跳过 manager APK"
             exit 0
           fi
-          echo "Manager CI run: $run_id"
-          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
-               "https://nightly.link/KernelSU-Next/KernelSU-Next/actions/runs/$run_id/manager.zip" \
-               -o manager.zip; then
+          echo "KSUN release = $rel"
+
+          gh api "repos/KernelSU-Next/KernelSU-Next/releases/tags/$rel" \
+            > rel.json 2>/dev/null || { echo "::warning::release 元信息取不到，跳过 manager APK"; exit 0; }
+
+          # 优先取正式版（非 spoofed）manager APK
+          asset=$(python3 - <<'PY'
+          import json, re
+          d = json.load(open('rel.json', encoding='utf-8'))
+          assets = d.get('assets', [])
+          pat = re.compile(r'^KernelSU_Next_v[0-9][0-9.]*_[0-9]+-release\.apk$')
+          hits = [a for a in assets if pat.match(a['name'])]
+          if not hits:
+              hits = [a for a in assets if a['name'].endswith('-release.apk')]
+          hits.sort(key=lambda a: a['name'])
+          print(hits[-1]['browser_download_url'] if hits else '')
+          PY
+          )
+          if [ -z "$asset" ]; then
+            echo "::warning::release 里没有 manager APK，跳过"
+            exit 0
+          fi
+          echo "manager asset = $asset"
+
+          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$asset" -o out/manager/manager.apk; then
             echo "::warning::manager APK 下载失败，不影响内核产物"
             exit 0
           fi
-          unzip -oq manager.zip -d out/manager
-          find out/manager -name '*.apk' -exec cp {} out/manager/ \; 2>/dev/null || true
           ls -lh out/manager/
 
       - name: "🧩 Fetch NoMount userspace metamodule"
@@ -275,7 +307,7 @@ jobs:
             --title "$tag" --notes "device: Xiaomi Mi 10S (thyme)
           kernel source: $KERNEL_SHA
           kernel release: $EXPECT_RELEASE
-          KernelSU-Next: ${KSUN_SHA:-$(git -C kernel/KernelSU-Next rev-parse --short HEAD 2>/dev/null || echo unknown)}
+          KernelSU-Next: ${KSUN_SHA:-unknown} (legacy branch, kernel version ${KSUN_VERSION:-?})
           NoMount: ${NOMOUNT_SHA:-unknown}
           NoMount userspace module: ${{ inputs.nomount_module_tag }}
 
