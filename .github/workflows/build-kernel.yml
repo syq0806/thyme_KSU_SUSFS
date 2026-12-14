@@ -93,8 +93,9 @@ jobs:
           set -euo pipefail
           mkdir -p clang && curl -fsSL --retry 5 --retry-delay 5 "$CLANG_URL" | tar -xz -C clang
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
-          clang/bin/clang --version | head -2
-          clang/bin/clang --version | grep -q "$EXPECT_CC" \
+          clang/bin/clang --version > clang-ver.txt
+          head -2 clang-ver.txt
+          grep -q "$EXPECT_CC" clang-ver.txt \
             || { echo "::error::clang 版本不对，期望含 $EXPECT_CC"; exit 1; }
 
       - name: "🧩 Fetch NoMount (maxsteeel/nomount)"
@@ -164,7 +165,8 @@ jobs:
           echo "--- 编译器一致性自检（modversions CRC 的前提）---"
           cc=$(grep -m1 '^CONFIG_CC_VERSION_TEXT=' out/.config | cut -d'"' -f2)
           echo "CC_VERSION_TEXT = $cc"
-          echo "$cc" | grep -q "$EXPECT_CC" \
+          echo "$cc" > cc-version.txt
+          grep -q "$EXPECT_CC" cc-version.txt \
             || { echo "::error::CC_VERSION_TEXT 与设备不一致，vendor 模块 CRC 会失配"; exit 1; }
 
       - name: "🏗️ Build kernel"
@@ -188,19 +190,25 @@ jobs:
           ls -lh out/arch/arm64/boot/Image
 
           echo "--- 内核内嵌版本串 ---"
-          strings out/arch/arm64/boot/Image | grep -m1 -E '^Linux version [0-9]+\.[0-9]+'
+          # 同样避开 `strings | grep -m1` 的 SIGPIPE 坑
+          strings out/arch/arm64/boot/Image > out/strings.txt
+          grep -m1 -E '^Linux version [0-9]+\.[0-9]+' out/strings.txt
           ours=$(cat out/include/config/kernel.release)
           echo "built=$ours target=$EXPECT_RELEASE"
           [ "$ours" = "$EXPECT_RELEASE" ] || { echo "::error::版本串不符，vendor 模块会加载失败"; exit 1; }
 
           echo "--- KSUN / NoMount 特征（硬校验）---"
           img=out/arch/arm64/boot/Image
-          # KernelSU-Next legacy 的内核自报版本串
-          strings $img | grep -qE 'KernelSU: welcome to KernelSU version [0-9]+' \
+          # 注意：不要写 `strings $img | grep -q ...`。
+          # grep -q 命中即退出会让上游 strings 收到 SIGPIPE，
+          # 而 GitHub runner 的 bash 默认带 `set -o pipefail`，
+          # 于是整条管道返回 141，被误判成「特征不存在」而失败。
+          # 先落盘再 grep，彻底避开这个坑。
+          strings "$img" > out/strings.txt
+          grep -qE 'KernelSU: welcome to KernelSU version [0-9]+' out/strings.txt \
             || { echo "::error::Image 中找不到 KernelSU 版本串，KSUN 未编入"; exit 1; }
-          strings $img | grep -m1 -E 'KernelSU: welcome to KernelSU version [0-9]+'
-          # NoMount 的 init 日志串
-          strings $img | grep -q 'NoMount: Loaded successfully' \
+          grep -m1 -E 'KernelSU: welcome to KernelSU version [0-9]+' out/strings.txt
+          grep -q 'NoMount: Loaded successfully' out/strings.txt \
             || { echo "::error::Image 中找不到 NoMount 特征，NoMount 未编入"; exit 1; }
           echo "  ✅ KSUN + NoMount 均已编入 Image"
 
@@ -266,7 +274,8 @@ jobs:
           fi
           module=$(find out/nomount -maxdepth 1 -type f -name 'NoMount-*-release-*.zip' -print -quit)
           [ -n "$module" ] || { echo "::warning::NoMount 模块 ZIP 未找到"; exit 0; }
-          unzip -l "$module" | grep -qE ' module\.prop$' || { echo "::warning::NoMount 模块内容异常"; exit 0; }
+          unzip -l "$module" > nomount-listing.txt
+          grep -qE ' module\.prop$' nomount-listing.txt || { echo "::warning::NoMount 模块内容异常"; exit 0; }
           echo "NOMOUNT_MODULE=$module"
           ls -lh out/nomount/
 

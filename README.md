@@ -116,7 +116,9 @@ KSUN legacy 的 `kernel/include/arch.h` 按版本选符号名：
 
 ### legacy 分支在 4.19 上需要的额外适配
 
-`scripts/fix-ksun-4.19.sh` 处理一处上游没覆盖的情况：
+`scripts/fix-ksun-4.19.sh` 处理两处上游没覆盖的情况。
+
+#### (1) `copy_to_kernel_nofault` fallback 宏
 
 ```c
 /* KSUN legacy: kernel/hook/patch_memory.c */
@@ -139,6 +141,73 @@ long notrace copy_to_kernel_nofault(void *dst, const void *src, size_t size);
 defaulting to 'int' [-Werror]`。
 
 修补脚本检测到内核已提供该函数时，移除 fallback 宏，改用内核自带实现。
+
+#### (2) `path_umount` 在 ThinLTO 下被消掉（**最隐蔽的一个**）
+
+KSUN 的 `kernel/feature/kernel_umount.c` 要调 `path_umount()` 来做「尝试卸载模块」。
+而这棵 4.19 内核**原本并没有** `path_umount` —— KSUN legacy 的 `kernel/Kbuild`
+会在**编译期**用 `sed -i` 把它自动注入进 `fs/namespace.c`：
+
+```make
+ifneq ($(shell grep -Eq "^int path_umount" $(srctree)/fs/namespace.c; echo $$?),0)
+$(info -- KSU_NEXT: adding function 'int path_umount(struct path *path, int flags);' ...)
+$(shell sed -i '/^static bool is_mnt_ns_file/i $(PATH_UMOUNT)' $(srctree)/fs/namespace.c;)
+endif
+```
+
+同时 `kernel_umount.c` 靠另一段 grep 决定走哪个分支：
+
+```c
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 9, 0) || defined(KSU_HAS_PATH_UMOUNT)
+	int err = path_umount(path, flags);      // 走注入进来的那个
+#else
+	ksys_umount(usermnt, flags);               // <5.9 的回退路径
+#endif
+```
+
+**问题在于注入出来的 `path_umount` 在内核内部没有任何引用**
+（`ksys_umount` 自己实现了一套等价逻辑），而本工程用
+clang r596125（= clang 22.0.2）+ `CONFIG_THINLTO=y` 编译：
+
+> ThinLTO 的 **PreLinkModule** pass 会在**编译期**对每个模块做 internalize + 死符号消除，
+> 「本模块内无人引用的全局函数」被直接消掉。
+
+于是这个函数根本没进 bitcode（`llvm-nm fs/namespace.o` 里查不到），
+链接期直接报：
+
+```
+ld.lld: error: undefined symbol: path_umount
+>>> referenced by kernel_umount.c:53
+>>>               vmlinux.o:(umount_tw_func)
+>>> did you mean: path_mount
+```
+
+**官方 LineageOS 内核同样用 clang 22 编、同样开了 THINLTO，所以官方内核里也没有这个符号。**
+这不是本工程引入的问题，而是 KSUN 的 grep 探测在「开了 LTO 的内核」上的固有误判。
+
+**修法**（`scripts/fix-ksun-4.19.sh`）：把 KSUN 的探测条件从
+「源码/注入里有这个函数」改成「**这个函数被 `EXPORT_SYMBOL` 导出**」——
+后者才是外部模块能真正链接到它的条件：
+
+```make
+# 原：grep -q "int\s\+path_umount"   → 有就定义 KSU_HAS_PATH_UMOUNT
+# 改：grep -q "EXPORT_SYMBOL(path_umount)"  → 必须真的导出才算可用
+```
+
+本机内核不满足 → `KSU_HAS_PATH_UMOUNT` 不定义 → KSUN 自动走它自己为 <5.9 内核
+准备的回退路径 `ksys_umount()`。这条路在本机是安全的：
+
+| 依赖 | 4.19 实际情况 |
+|---|---|
+| `ksys_umount` 声明 | `include/linux/syscalls.h:1147` ✓ |
+| `ksys_umount` 符号 | `vmlinux` 里 `T ksys_umount` ✓ |
+| `set_fs(KERNEL_DS)` | arm64 上是完整实现（设 `addr_limit` + 开 UAO）✓ |
+| `get_fs()` / `mm_segment_t` | `arch/arm64/include/asm/uaccess.h` ✓ |
+
+所以「尝试卸载模块」功能照常工作，`path_umount` 走的是等价语义。
+
+> 顺带说明为什么不能靠「关掉 ThinLTO」来绕过：内核必须与官方用**同样的编译选项**，
+> 否则 `CONFIG_MODVERSIONS` 的符号 CRC 对不上，vendor 模块（rmnet/gspca）全部加载失败。
 
 **已实测：修补后整个内核 42 个 KSUN 对象 + NoMount 全部零错误编译通过。**
 
@@ -209,20 +278,20 @@ vendor/kona-perf_defconfig          (基线)
 这四个官方片段都直接来自内核仓库本身（`arch/arm64/configs/vendor/`），
 所以 CI 永远跟着上游走，不会和 LineageOS 的更新脱节。
 
-**已本地逐行 diff 验证**：合并结果与设备实测 `/proc/config.gz`（6538 行）
-相比，差异**只有 24 行**，全部属于：
+**已本地逐行 diff 验证**：用 CI 同款 clang r596125 复现合并结果，与设备实测
+`/proc/config.gz`（6538 行）相比，**只有 14 行差异**，全部属于：
 
 * 编译器版本项（`CONFIG_CC_VERSION_TEXT` / `CLANG_VERSION` / `AS_VERSION` /
-  `LLD_VERSION` / `CC_HAS_AUTO_VAR_INIT_ZERO_*`）—— CI 用同款 r596125 即自动对齐；
-* 我们主动添加的 `CONFIG_KSU*` / `CONFIG_NOMOUNT` 条目。
+  `LLD_VERSION` / `CC_HAS_AUTO_VAR_INIT_ZERO_*`）；
+* 我们主动添加的 `CONFIG_KSU*` / `CONFIG_KPROBES*` / `CONFIG_NOMOUNT` 条目。
 
-其余 6514 行**完全一致**。
+其余 6524 行**完全一致**。
 
 `configs/thyme-los24.config` 一并留在仓库里，作为「设备实测 ground truth」的存档。
 
-> 本地复现时用的是 clang 11，所以编译器版本项也是差异的一部分；CI 用 r596125
-> 之后，这几行会自动与设备对齐，只剩下我们主动添加的 KSU / NoMount 条目。
-> 复现脚本：`scripts/local-check-config.sh`。
+> 本地用 clang 11 复现时差异是 24 行（多出编译器版本项）；
+> 换成 CI 的 clang 22（r596125）后自动收敛到 14 行。
+> 复现脚本：`scripts/local-check-config.sh` 与 `scripts/full-ci-check.sh`。
 
 > 注意 `CONFIG_KSU` 依赖 `CONFIG_KPROBES && CONFIG_EXT4_FS`。
 > 设备原生内核**没有开 KPROBES**，本工程主动打开（KSUN 的 Kconfig 依赖它，
@@ -352,13 +421,18 @@ adb shell su -c id                                # 装好 manager 并授权后�
 ```
 .github/workflows/build-kernel.yml   编译流水线
 scripts/integrate.sh                 KSUN(legacy) + NoMount 集成
-scripts/fix-ksun-4.19.sh             KSUN legacy 在 4.19 上的兼容性修补（copy_to_kernel_nofault）
+scripts/fix-ksun-4.19.sh             KSUN legacy 在 4.19 上的两处兼容性修补
+                                     （copy_to_kernel_nofault 宏 / path_umount 导出）
 scripts/fix-rejects.sh               手工适配 SUSFS 4.19 补丁的 3 个 .rej（SUSFS 阶段用）
 scripts/fix-ksun-rejects.sh          SUSFS ↔ KSUN 适配占位（SUSFS 阶段用）
 scripts/pack-boot.sh                 用 magiskboot 把 Image 塞进 boot.img（WSL 里跑）
+scripts/full-ci-check.sh             本地完整复刻 CI 全流程（干净 out + 同款 clang）
 scripts/local-check-config.sh        本地复刻 CI 的配置生成流程并与设备 config 对比
 scripts/local-check-legacy.sh        本地完整编译验证（KSUN + NoMount）
 scripts/local-iter.sh                增量编译快速迭代
+scripts/trigger-ci.sh                用本机 PAT 触发 / 查询 GitHub Actions
+scripts/watch-ci.sh                  轮询 CI 各步骤状态
+scripts/cancel-ci.sh                 取消指定的 CI run
 configs/ksun-nomount.config          KSUN / NoMount 配置片段（CI 实际使用）
 configs/thyme-los24.config           设备实测内核配置（存档，用于核对配置漂移）
 docs/SUSFS-KSUN-适配.md               SUSFS × KernelSU-Next 的适配可行性分析
