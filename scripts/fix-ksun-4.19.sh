@@ -348,4 +348,233 @@ else
   info "找不到 $STH，跳过"
 fi
 
-echo "  [fix] 4.19 兼容性修补完成"
+echo "  [fix] 4.19 兼容性修补完成（第 1~4 步）"
+
+# ---------- 5) 补上 syscall-table 模式缺失的 ksud 初始化探测 ----------
+#
+# 上游 kprobes 模式靠 ksu_handle_execveat_ksud() 在 execve/execveat 时探测两件事：
+#   1) /system/bin/init second_stage
+#        -> apply_kernelsu_rules() + setup_ksu_cred()
+#      不应用 SELinux 规则，内核连 /data/system/packages.list 都读不到，
+#      track_throne() 直接 pr_err 返回，manager 永远识别不出来。
+#   2) /system/bin/app_process -Xzygote
+#        -> on_post_fs_data() -> ksu_observer_init()
+#      注册 /data/system 的 fsnotify，是 manager 识别的唯一触发器。
+#
+# 但 CONFIG_KSU_SYSCALL_TABLE_HOOK 模式下，syscall_table_hook.c 只调
+# ksu_handle_execveat_sucompat_user()，从不调 ksu_handle_execveat_ksud()，
+# 于是内建模式（ksu_late_loaded == false）里上面两件事一次都不会发生。
+#
+# syscall-table 钩子拿不到内核态的 struct user_arg_ptr 数组
+# （那是 fs/exec.c 的 do_execveat_common() 构造的），也拿不到 struct filename 对象；
+# 而上游 kprobes 的 ksu_execve_syscall_common() 在 4.19 上又编译不过
+# （它用了 5.18+ 才有的 user_arg_ptr.ptr.native）。
+# 所以这里按用户态指针做等价探测：只读 filename 与 argv[1] 两个字符串。
+
+if [ -f "$KSU/runtime/ksud_integration.c" ] && [ -f "$KSU/hook/syscall_table_hook.c" ]; then
+  ( cd "$KTREE" && python3 - <<'PYEOF'
+import sys
+
+# ---------- A) ksud_integration.c: 新增 ksu_ksud_execve_probe() ----------
+p = 'KernelSU-Next/kernel/runtime/ksud_integration.c'
+s = open(p, encoding='utf-8').read()
+
+if 'ksu_ksud_execve_probe' in s:
+    print("  [fix] ksud_integration.c: ksu_ksud_execve_probe 已存在，跳过")
+else:
+    ANCHOR_A = "// IMPORTANT NOTE: the call from execve_handler_pre WON'T provided correct value for envp and flags in GKI version"
+    if ANCHOR_A not in s:
+        print("  [fix] ❌ ksud_integration.c: 找不到锚点，无法插入 ksu_ksud_execve_probe")
+        sys.exit(1)
+
+    NEW_A = '''/*
+ * NOTE(thyme-4.19): 4.19 syscall-table hook 模式的 ksud 初始化探测。
+ *
+ * 上游 kprobes 模式靠 ksu_handle_execveat_ksud() 在 execve/execveat 时探测两件事：
+ *   1) /system/bin/init second_stage
+ *        -> apply_kernelsu_rules() + setup_ksu_cred()
+ *      不应用 SELinux 规则，内核连 /data/system/packages.list 都读不到，
+ *      track_throne() 直接 pr_err 返回，manager 永远识别不出来。
+ *   2) /system/bin/app_process -Xzygote
+ *        -> on_post_fs_data() -> ksu_observer_init()
+ *      注册 /data/system 的 fsnotify，是 manager 识别的唯一触发器。
+ *
+ * 但 CONFIG_KSU_SYSCALL_TABLE_HOOK 模式下 syscall_table_hook.c 只调
+ * ksu_handle_execveat_sucompat_user()，从不调 ksu_handle_execveat_ksud()，
+ * 于是内建模式（ksu_late_loaded == false）里上面两件事一次都不会发生。
+ *
+ * syscall-table 钩子拿不到内核态的 struct user_arg_ptr 数组
+ * （那是 fs/exec.c 的 do_execveat_common() 构造的），也拿不到 struct filename 对象，
+ * 而上游 kprobes 的 ksu_execve_syscall_common() 在 4.19 上又编译不过
+ * （它用了 5.18+ 才有的 user_arg_ptr.ptr.native）。
+ * 所以这里按用户态指针做等价探测：只读 filename 与 argv[1] 两个字符串，
+ * 语义与上游 ksu_handle_execveat_ksud() 的两个探测点一致。
+ */
+static bool ksu_4_19_read_user_str(const char __user *p, char *buf, size_t len)
+{
+\tif (!p || !buf || len == 0)
+\t\treturn false;
+\tmemset(buf, 0, len);
+\tif (strncpy_from_user(buf, p, len - 1) < 0)
+\t\treturn false;
+\treturn true;
+}
+
+static const char __user *ksu_4_19_user_arg1(
+\tconst char __user *const __user *argv_user)
+{
+\tconst char __user *arg = NULL;
+
+\tif (!argv_user)
+\t\treturn NULL;
+\tif (get_user(arg, argv_user + 1))
+\t\treturn NULL;
+\treturn arg;
+}
+
+void ksu_ksud_execve_probe(const char __user *filename_user,
+\t\t\t   const char __user *const __user *argv_user)
+{
+\tstatic bool init_second_stage_executed;
+\tstatic bool first_zygote = true;
+\tchar path[64];
+\tchar arg1[64];
+
+\tif (!filename_user || !argv_user)
+\t\treturn;
+
+\tif (!ksu_4_19_read_user_str(filename_user, path, sizeof(path)))
+\t\treturn;
+
+\tif (!init_second_stage_executed && !strcmp(path, "/system/bin/init")) {
+\t\tif (ksu_4_19_read_user_str(ksu_4_19_user_arg1(argv_user),
+\t\t\t\t\t    arg1, sizeof(arg1)) &&
+\t\t    !strcmp(arg1, "second_stage")) {
+\t\t\tstruct callback_head *cb;
+
+\t\t\tpr_info("sth: init second_stage executed\\n");
+\t\t\tcb = kzalloc(sizeof(*cb), GFP_ATOMIC);
+\t\t\tif (cb) {
+\t\t\t\tcb->func = ksu_initialize_selinux_tw_func;
+\t\t\t\tif (task_work_add(current, cb, TWA_RESUME)) {
+\t\t\t\t\tkfree(cb);
+\t\t\t\t\tpr_warn("sth: selinux init task_work failed\\n");
+\t\t\t\t}
+\t\t\t} else {
+\t\t\t\tpr_warn("sth: selinux init alloc failed\\n");
+\t\t\t}
+\t\t\tinit_second_stage_executed = true;
+\t\t}
+\t}
+
+\tif (first_zygote && !strcmp(path, "/system/bin/app_process")) {
+\t\tif (ksu_4_19_read_user_str(ksu_4_19_user_arg1(argv_user),
+\t\t\t\t\t    arg1, sizeof(arg1)) &&
+\t\t    !strcmp(arg1, "-Xzygote")) {
+\t\t\tstruct task_struct *init_task;
+
+\t\t\tpr_info("sth: exec zygote, /data prepared\\n");
+\t\t\trcu_read_lock();
+\t\t\tinit_task = rcu_dereference(current->real_parent);
+\t\t\tif (init_task)
+\t\t\t\ttask_work_add(init_task, &on_post_fs_data_cb,
+\t\t\t\t\t\tTWA_RESUME);
+\t\t\trcu_read_unlock();
+\t\t\tfirst_zygote = false;
+\t\t}
+\t}
+}
+
+'''
+
+    s = s.replace(ANCHOR_A, NEW_A + ANCHOR_A, 1)
+    open(p, 'w', encoding='utf-8').write(s)
+    print("  [fix] ✅ ksud_integration.c: 新增 ksu_ksud_execve_probe()")
+
+# ---------- B) syscall_table_hook.c: 在 execve / execveat 钩子里调用它 ----------
+p = 'KernelSU-Next/kernel/hook/syscall_table_hook.c'
+s = open(p, encoding='utf-8').read()
+
+if 'ksu_ksud_execve_probe' in s:
+    print("  [fix] syscall_table_hook.c: 已调用 ksu_ksud_execve_probe，跳过")
+else:
+    DECL_OLD = '#include "runtime/ksud.h"\n'
+    DECL_NEW = ('#include "runtime/ksud.h"\n'
+                '// NOTE(thyme-4.19): syscall-table 模式补上 ksud 初始化探测，\n'
+                '// 原因与语义说明见 runtime/ksud_integration.c 里同名函数的注释。\n'
+                'extern void ksu_ksud_execve_probe(const char __user *filename_user,\n'
+                '\t\t\t   const char __user *const __user *argv_user);\n')
+
+    EXECVE_OLD = ('\tlong adb_ret = 0;\n'
+                  '\n'
+                  '\tif (current->pid != 1 && is_init(current_cred())) {\n'
+                  '\t\tksu_sth_init_exec_tracker(*filename_user);\n')
+    EXECVE_NEW = ('\tlong adb_ret = 0;\n'
+                  '\n'
+                  '\t// NOTE(thyme-4.19): 补上 ksud 初始化探测（init second_stage / zygote）。\n'
+                  '\tksu_ksud_execve_probe((const char __user *)PT_REGS_PARM1(regs),\n'
+                  '\t\t\t      (const char __user *const __user *)PT_REGS_PARM2(regs));\n'
+                  '\n'
+                  '\tif (current->pid != 1 && is_init(current_cred())) {\n'
+                  '\t\tksu_sth_init_exec_tracker(*filename_user);\n')
+
+    EXECVEAT_OLD = ('\tlong adb_ret = 0;\n'
+                    '\n'
+                    '\t// New bionic maps execve to execveat(AT_FDCWD, path, argv, envp, 0)\n')
+    EXECVEAT_NEW = ('\tlong adb_ret = 0;\n'
+                    '\n'
+                    '\t// NOTE(thyme-4.19): 补上 ksud 初始化探测（init second_stage / zygote）。\n'
+                    '\tksu_ksud_execve_probe((const char __user *)PT_REGS_PARM2(regs),\n'
+                    '\t\t\t      (const char __user *const __user *)PT_REGS_PARM3(regs));\n'
+                    '\n'
+                    '\t// New bionic maps execve to execveat(AT_FDCWD, path, argv, envp, 0)\n')
+
+    for old, new, tag in ((DECL_OLD, DECL_NEW, 'include 段'),
+                          (EXECVE_OLD, EXECVE_NEW, 'execve 钩子'),
+                          (EXECVEAT_OLD, EXECVEAT_NEW, 'execveat 钩子')):
+        if old not in s:
+            print("  [fix] ❌ syscall_table_hook.c: 找不到锚点(%s)" % tag)
+            sys.exit(1)
+        s = s.replace(old, new, 1)
+
+    open(p, 'w', encoding='utf-8').write(s)
+    print("  [fix] ✅ syscall_table_hook.c: execve / execveat 钩子补上 ksu_ksud_execve_probe()")
+
+# ---------- C) boot_event.c: 内建模式补一次主动的 manager 识别 ----------
+p = 'KernelSU-Next/kernel/runtime/boot_event.c'
+s = open(p, encoding='utf-8').read()
+
+MARK_C = 'NOTE(thyme-4.19): 内建模式补一次主动的 manager 识别'
+if MARK_C in s:
+    print("  [fix] boot_event.c: 已补主动识别，跳过")
+else:
+    OLD = ('\tksu_observer_init();\n'
+           "\t/* After the observer is up, so a ksud install can't slip in between. */\n")
+    NEW = ('\tksu_observer_init();\n'
+           '\t/*\n'
+           '\t * NOTE(thyme-4.19): 内建模式补一次主动的 manager 识别。\n'
+           '\t * 上游只在 late-load 分支调用 track_throne(false)；内建分支没有这一步，\n'
+           '\t * 开机后 ksu_manager_appid 一直是 KSU_INVALID_APPID(-1)，\n'
+           '\t * manager 一直停在「未连接」。\n'
+           '\t * 正常路径是 PMS 每次开机扫描完成后重写 /data/system/packages.list，\n'
+           '\t * 由 /data/system 的 fsnotify 事件被动触发 track_throne(false)；\n'
+           '\t * 这里再主动做一次，把识别时点提前到 post-fs-data，\n'
+           '\t * 消除「PMS 还没写 packages.list，manager 就来握手」的竞态。\n'
+           '\t */\n'
+           '\ttrack_throne(false);\n'
+           "\t/* After the observer is up, so a ksud install can't slip in between. */\n")
+
+    if OLD not in s:
+        print("  [fix] ❌ boot_event.c: 找不到锚点")
+        sys.exit(1)
+
+    s = s.replace(OLD, NEW, 1)
+    open(p, 'w', encoding='utf-8').write(s)
+    print("  [fix] ✅ boot_event.c: on_post_fs_data() 补一次 track_throne(false)")
+PYEOF
+  )
+else
+  info "找不到 ksud_integration.c / syscall_table_hook.c，跳过第 5 步"
+fi
+
+echo "  [fix] 5. 全部 4.19 兼容性修补完成"

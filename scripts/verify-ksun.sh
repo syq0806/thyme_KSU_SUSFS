@@ -65,7 +65,7 @@ echo
 echo "[5] 需要 root 的检查"
 if [ "$(id -u)" = "0" ]; then
   echo "  · dmesg 里的内核自报："
-  dmesg 2>/dev/null | grep -iE "KernelSU: welcome|NoMount: Loaded|Crowning manager|sth:|install fd|handle_setresuid" | sed 's/^/    /'
+  dmesg 2>/dev/null | grep -iE "KernelSU: welcome|NoMount: Loaded|Crowning manager|sth:|install fd|handle_setresuid|packages.list detected" | sed 's/^/    /'
 
   echo
   echo "  -- KernelSU 内核侧 --"
@@ -89,7 +89,29 @@ if [ "$(id -u)" = "0" ]; then
   fi
 
   echo
+  echo "  -- ksud 初始化探测（本工程的第二个修复点）--"
+  # syscall-table 模式原本从不调用 ksu_handle_execveat_ksud()，
+  # 于是 init second_stage 与 zygote 的两个探测点一次都不会触发：
+  #   init second_stage -> apply_kernelsu_rules()  （不应用 SELinux 规则就读不到 packages.list）
+  #   zygote exec        -> on_post_fs_data()       （不注册 fsnotify 就没有识别触发器）
+  if dmesg 2>/dev/null | grep -q "sth: init second_stage executed"; then
+    ok "init second_stage 探测命中 —— SELinux 规则已应用（内核能读 packages.list）"
+  else
+    bad "没有 'sth: init second_stage executed' —— SELinux 规则没应用，内核读不到 packages.list"
+  fi
+  if dmesg 2>/dev/null | grep -q "sth: exec zygote"; then
+    ok "zygote 探测命中 —— fsnotify 观察器已注册（manager 识别的触发器就位）"
+  else
+    bad "没有 'sth: exec zygote' —— fsnotify 观察器没注册，manager 永远识别不出来"
+  fi
+
+  echo
   echo "  -- manager 身份识别与 fd 安装 --"
+  if dmesg 2>/dev/null | grep -q "packages.list detected"; then
+    ok "fsnotify 收到了 packages.list 事件（识别链路被触发）"
+  else
+    info "还没有 'packages.list detected' —— 本次开机 PMS 尚未重写 packages.list（正常，靠主动识别兜底）"
+  fi
   if dmesg 2>/dev/null | grep -q "Crowning manager"; then
     dmesg 2>/dev/null | grep "Crowning manager" | head -1 | sed 's/^/    /'
     ok "内核已认出 manager（throne_tracker 记录了它的 uid）"

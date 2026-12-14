@@ -307,6 +307,136 @@ static long ksu_sth_reboot(const struct pt_regs *regs)
 > 现在改成 `llvm-nm > out/vmlinux.nm` 后 `grep -q out/vmlinux.nm`，不经过管道。
 > 同样的坑在 `strings "$img" | grep -q` 上也踩过一次。
 
+#### (4) syscall-table 模式从不调用 `ksu_handle_execveat_ksud()`（**第二个致命缺陷**）
+
+上游 kprobes 模式靠 `ksu_handle_execveat_ksud()`（`runtime/ksud_integration.c`）
+在每次 `execve`/`execveat` 时探测两件**开机必需**的事：
+
+| 探测点 | 触发动作 | 不做会怎样 |
+|---|---|---|
+| `/system/bin/init second_stage` | `apply_kernelsu_rules()` + `setup_ksu_cred()` | **SELinux 规则从未应用** → 内核连 `/data/system/packages.list` 都读不到 → `track_throne()` 直接 `pr_err` 返回 → manager 永远识别不出来 |
+| `/system/bin/app_process -Xzygote` | 给 init 加 task_work → `on_post_fs_data()` → `ksu_observer_init()` | **`/data/system` 的 fsnotify 从未注册** → manager 识别的唯一触发器不存在 |
+
+而 `hook/syscall_table_hook.c` 的 `ksu_sth_execve()` / `ksu_sth_execveat()`
+**只调 `ksu_handle_execveat_sucompat_user()`，从不调 `ksu_handle_execveat_ksud()`**：
+
+```c
+static long ksu_sth_execveat(const struct pt_regs *regs)
+{
+	...
+	} else {
+		ksu_handle_execveat_sucompat_user(filename_user, __NR_execveat, regs);
+	}                      // ← 没有 ksu_handle_execveat_ksud()
+	return ksu_sth_call_orig(__NR_execveat, regs);
+}
+```
+
+于是**内建模式**（`ksu_late_loaded == false`，即 `core/init.c` 的 `else` 分支）
+里，上面两件事一次都不会发生。这个缺陷和 (3) 一样隐蔽：内核照样编译、照样启动、
+`dmesg` 一切正常，但 manager 永远停在「未连接」。
+
+> 为什么不能直接复用上游的 `ksu_handle_execveat_ksud()`：
+> 它要求 `struct filename *`（内核对象）和 `struct user_arg_ptr *`（内核态的
+> argv 数组，由 `fs/exec.c` 的 `do_execveat_common()` 构造）。
+> syscall-table 钩子两样都拿不到 —— 只有用户态的裸指针。
+> 而上游 kprobes 的 `ksu_execve_syscall_common()` 虽然手工构造了这两个结构，
+> 但它用的是 `user_arg_ptr.ptr.native`，那是 **5.18+** 的定义，
+> 4.19 的 `struct user_arg_ptr` 只有 `{ void __user *ptr; unsigned long len; }`，
+> 在 4.19 上**根本编译不过**（所以它被 `#ifdef KSU_KPROBES_HOOK` 包着）。
+
+**采取的方案**：`scripts/fix-ksun-4.19.sh` 第 5 步新增 `ksu_ksud_execve_probe()`，
+按用户态指针做**等价探测**（只读 `filename` 与 `argv[1]` 两个字符串），
+语义与上游的两个探测点一一对应：
+
+```c
+/* /system/bin/init second_stage */
+if (!init_second_stage_executed && !strcmp(path, "/system/bin/init")) {
+	if (!strcmp(arg1, "second_stage")) {
+		cb->func = ksu_initialize_selinux_tw_func;   /* apply_kernelsu_rules + setup_ksu_cred */
+		task_work_add(current, cb, TWA_RESUME);
+		init_second_stage_executed = true;
+	}
+}
+
+/* /system/bin/app_process -Xzygote */
+if (first_zygote && !strcmp(path, "/system/bin/app_process")) {
+	if (!strcmp(arg1, "-Xzygote")) {
+		init_task = rcu_dereference(current->real_parent);   /* init */
+		task_work_add(init_task, &on_post_fs_data_cb, TWA_RESUME);
+		first_zygote = false;
+	}
+}
+```
+
+然后在 `ksu_sth_execve()` / `ksu_sth_execveat()` 里调用它。
+`ksu_ksud_execve_probe` 也是流水线里的硬校验符号之一。
+
+#### (5) 内建模式开机没有主动的 manager 识别（**第三个缺陷，竞态**）
+
+`core/init.c` 里 `track_throne(false)`（完整识别）**只在 late-load 分支**被调用：
+
+```c
+if (ksu_late_loaded) {
+	...
+	ksu_boot_completed = true;
+	track_throne(false);        // ← 只有这里
+} else {
+	ksu_syscall_hook_manager_init();
+	ksu_allowlist_init();
+	ksu_throne_tracker_init();
+	ksu_ksud_init();
+	ksu_preinit_init();
+	ksu_file_wrapper_init();
+	// ← 没有 track_throne
+}
+```
+
+内建模式（我们）走 `else` 分支，完整识别只能靠
+`/data/system` 的 fsnotify 事件被动触发（`pkg_observer.c` 监听 packages.list 的
+`FS_CREATE`/`FS_MOVED_TO`），而 `on_boot_completed()` 里调的 `track_throne(true)`
+是 **prune 模式**，不做识别。
+
+这条链路的正常时序是：
+
+```
+init second_stage ──> apply_kernelsu_rules()          （SELinux 规则就位）
+        │
+        v
+zygote exec       ──> on_post_fs_data() ──> ksu_observer_init()   （fsnotify 就位）
+        │
+        v
+PMS 扫描完成      ──> 重写 /data/system/packages.list
+        │              （LineageOS 24 的 Settings.writeLPr() → writePackageListLPr()，
+        │               PackageManagerService.java L2635，每次开机必写）
+        v
+fsnotify 事件      ──> track_throne(false) ──> 认出 manager ──> ksu_set_manager_appid(uid)
+        │
+        v
+manager 启动       ──> reboot supercall ──> is_manager() 成立 ──> 拿到 fd ──> root 成立
+```
+
+时序上是成立的，但**中间有一段依赖 PMS 行为**：万一 PMS 这一轮没重写
+packages.list，识别就永远不会发生，manager 握手直接失败。
+
+**采取的方案**：第 5 步同时在 `boot_event.c` 的 `on_post_fs_data()` 里
+（`ksu_observer_init()` 之后）主动补一次 `track_throne(false)`，
+把识别时点从「PMS_READY 之后」提前到「post-fs-data」，
+消除「PMS 还没写 packages.list，manager 就来握手」的竞态。
+
+> **关于 `/data/system/packages.list` 是否还在（已查实）**：
+> 这是 manager 识别的数据源，必须确认 Android 17 上它没被废弃。
+> 直接拉 LineageOS 的 `android_frameworks_base` 分支 `lineage-24.2`
+> （= LineageOS 24 / Android 17）的 `services/core/java/com/android/server/pm/Settings.java`：
+>
+> * L791 `mPackageListFilename = new File(mSystemDir, "packages.list");` —— 仍在
+> * L3414 `void writePackageListLPr()` / L3418 `writePackageListLPr(int creatingUserId)` —— 仍在
+> * L3534 `writePackageListLPrInternal()` —— 仍在
+> * `PackageManagerService.java` L2635 在 package scanning 之后调 `writeSettingsLPrTEMP()`
+>   → `mSettings.writeLPr()` → `writePackageListLPr()`，**每次开机必写**
+>
+> 行格式也与 KSUN 的解析器逐字一致（`<包名> <uid> <0|1> <数据目录> <seinfo> <gids> ...`），
+> KSUN 取前两列（包名 + uid），其余字段截断也不影响。
+
 ##### manager 侧的握手链路（已对 manager APK 逐字节反汇编核实）
 
 要确认这两个钩子真的够，必须先搞清 manager 到底怎么跟内核对话。

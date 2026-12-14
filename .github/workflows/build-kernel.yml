@@ -229,14 +229,20 @@ jobs:
           [ -s out/vmlinux.nm ] || { echo "::error::llvm-nm 读不出 vmlinux 符号"; exit 1; }
           for sym in ksu_sth_setresuid ksu_sth_reboot \
                      ksu_handle_sys_reboot ksu_handle_setresuid \
+                     ksu_ksud_execve_probe \
                      __arm64_sys_reboot __arm64_sys_setresuid; do
             if ! grep -qE " [tT] ${sym}(\.|$)" out/vmlinux.nm; then
-              echo "::error::vmlinux 里缺少 $sym —— setresuid/reboot 钩子没编进去，manager 拿不到 fd"
+              echo "::error::vmlinux 里缺少 $sym —— setresuid/reboot 钩子或 ksud 初始化探测没编进去"
               exit 1
             fi
             echo "  ✅ $sym"
           done
           echo "  ✅ setresuid + reboot 两个钩子都在（运行时日志应为 sth: 6/6 syscalls hooked）"
+          # ksu_ksud_execve_probe 是 syscall-table 模式补上的 ksud 初始化探测：
+          #   init second_stage -> apply_kernelsu_rules() + setup_ksu_cred()
+          #   zygote exec        -> on_post_fs_data() -> ksu_observer_init()
+          # 少了它，SELinux 规则从不应用、fsnotify 观察器从不注册，
+          # 内核连 /data/system/packages.list 都读不到，manager 永远「未连接」。
 
       - name: "📱 Fetch KernelSU-Next manager APK"
         env:
