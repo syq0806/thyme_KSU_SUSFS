@@ -7,3 +7,6 @@ __pycache__/
 
 # CI 产物下载与本地对比目录
 ci-out/
+
+# WSL 输出重定向的临时文件
+.wsl*.txt

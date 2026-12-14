@@ -1,7 +1,0 @@
-addr=00000000000014ec
-
-Disassembly of section .text:
-
-00000000000014ec <Java_com_rifsxd_ksunext_Natives_getManagerUAPIVersion>:
-    14ec: 528000c0     	mov	w0, #0x6                // =6
-    14f0: d65f03c0     	ret
