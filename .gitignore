@@ -2,3 +2,5 @@
 logs/
 out/
 *.log
+__pycache__/
+*.pyc

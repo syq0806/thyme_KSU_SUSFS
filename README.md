@@ -238,6 +238,10 @@ Linux version 4.19.325-cip136-st20-perf-g6b34d2476532 (root@7e48aa63425d) ...
 CI 里有一道硬校验：`make kernelrelease` 的输出必须等于
 `4.19.325-cip136-st20-perf-g6b34d2476532`，不等就直接 `::error::` 失败。
 
+> **已从原厂 boot.img 里直接验证过**（`magiskboot unpack` 出来的官方内核）：
+> `Linux version 4.19.325-cip136-st20-perf-g6b34d2476532 (root@7e48aa63425d) (Android (15071444, +pgo, +bolt, +lto, +mlgo, based on r596125) clang version 22.0.2 …)`
+> —— 版本串与编译器与本工程的构建**逐字一致**。
+
 > 版本串不一致的后果：vermagic 不匹配 → vendor 模块（rmnet / gspca）加载失败
 > → **无移动数据、无 WiFi**，但手机能开机，很难查。
 
@@ -379,12 +383,57 @@ dispatcher/functable hook，不再暴露那套源码内调用点 API。
 2. 产物：
    * `AK3_thyme_KSUN_NoMount.zip` —— AnyKernel3 直刷包（recovery 刷，只动 boot）
    * `Image` —— 裸内核
-   * `manager/` —— 对应版本的 KernelSU-Next 管理器 APK
-   * `nomount/` —— NoMount 用户态 metamodule
-3. 刷入（二选一）：
-   * recovery 刷 `AK3_thyme_KSUN_NoMount.zip`
-   * 或用 `magiskboot` 把 `Image` 塞进现有 LineageOS `boot.img` 后 `fastboot flash boot`
-     （`scripts/pack-boot.sh` 已写好）
+   * `manager/manager.apk` —— KernelSU-Next 管理器
+   * `nomount/NoMount-v2.3.1-release-785.zip` —— NoMount 用户态 metamodule
+3. 刷入（二选一，见下）
+
+### 路径 A：`fastboot flash boot`（推荐，不依赖 TWRP）
+
+需要原厂 `boot.img` 作为模板。本机已有：
+
+```
+F:\小米10s刷lineageos\02-LineageOS24\los-boot-img\boot.img
+```
+
+打包脚本（WSL 里跑）：
+
+```bash
+bash scripts/get-magiskboot.sh          # 首次：下载 magiskboot
+export MAGISKBOOT=~/kernel/thyme-ksu/tools/magiskboot
+
+bash scripts/pack-boot.sh \
+  <CI 产出的 Image> \
+  '/mnt/f/小米10s刷lineageos/02-LineageOS24/los-boot-img/boot.img' \
+  ~/kernel/thyme-ksu/bootimg/boot_ksun.img
+```
+
+脚本用 `magiskboot unpack -h` → 替换 `kernel` → `magiskboot repack`，
+**boot 头（header v3 / pagesize 4096 / os_version 17.0.0 / 内嵌 vbmeta）全部沿用原厂**。
+
+**已实测**：
+* 回读新 boot.img 里的 kernel，sha256 与源 Image **完全一致**；
+* ramdisk.cpio 解压后 sha256 **与原厂完全一致**（`1b895c03…`），只有 gzip 压缩率微差；
+* 新 boot.img 里的内核 version 串为
+  `4.19.325-cip136-st20-perf-g6b34d2476532`，与设备当前一致。
+
+刷入：
+
+```bash
+adb reboot bootloader
+fastboot flash boot boot_ksun.img
+fastboot reboot
+```
+
+### 路径 B：recovery 刷 AK3 包
+
+```bash
+fastboot flash boot AK3_thyme_KSUN_NoMount.zip
+```
+
+需要 TWRP 等支持 AnyKernel3 的第三方 recovery。**只动 boot 分区，不碰 dtbo/vendor_boot。**
+
+> AK3 打包流程也已在本地复刻验证（`scripts/local-check-ak3.sh`）：
+> 产出的 zip 里 `Image.gz` 解压后与内核 sha256 一致，`BLOCK=boot;`、`device.name1=thyme`。
 
 ### 刷机前必读
 
@@ -392,6 +441,9 @@ dispatcher/functable hook，不再暴露那套源码内调用点 API。
   部分第三方构建的 dtbo 会造成屏幕手势失效。
 * 本机是 4.19 传统 boot，**没有 init_boot 分区**，无需处理。
 * 刷之前先备份：`fastboot flash boot backup_boot.img`
+* **别忘 vbmeta**：原厂 `vbmeta.img` 也在同一目录（`los-boot-img/vbmeta.img`）。
+  若设备处于 AVB verification 状态且刷入后卡在开机logo，用它一并刷：
+  `fastboot flash vbmeta vbmeta.img`（注意这会关闭验证，仅在必要时使用）。
 * 刷完立刻验证：
   ```
   adb shell cat /proc/version    # 必须仍是 4.19.325-cip136-st20-perf-g6b34d2476532
@@ -425,7 +477,10 @@ scripts/fix-ksun-4.19.sh             KSUN legacy 在 4.19 上的两处兼容性�
                                      （copy_to_kernel_nofault 宏 / path_umount 导出）
 scripts/fix-rejects.sh               手工适配 SUSFS 4.19 补丁的 3 个 .rej（SUSFS 阶段用）
 scripts/fix-ksun-rejects.sh          SUSFS ↔ KSUN 适配占位（SUSFS 阶段用）
-scripts/pack-boot.sh                 用 magiskboot 把 Image 塞进 boot.img（WSL 里跑）
+scripts/pack-boot.sh                 用 magiskboot 把 Image 塞进原厂 boot.img（WSL 里跑）
+scripts/get-magiskboot.sh            下载 magiskboot（Magisk v31+ 从 APK 里取）
+scripts/check-boot-pack.sh           校验打包后的 boot.img（内核 sha256 / ramdisk 等价性）
+scripts/local-check-ak3.sh           本地复刻 CI 的 AK3 打包并校验 zip 内容
 scripts/full-ci-check.sh             本地完整复刻 CI 全流程（干净 out + 同款 clang）
 scripts/local-check-config.sh        本地复刻 CI 的配置生成流程并与设备 config 对比
 scripts/local-check-legacy.sh        本地完整编译验证（KSUN + NoMount）

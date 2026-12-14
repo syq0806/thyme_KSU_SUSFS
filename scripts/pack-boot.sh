@@ -39,7 +39,12 @@ sha256sum "$WORK/kernel"
 
 echo
 echo "== 重新打包 =="
-"$MAGISKBOOT" repack "$WORK" "$OUTPUT"
+# magiskboot 的用法是：repack [-n] <origbootimg> [outbootimg]
+#   —— 模板取自 <origbootimg>，组件文件取自「当前目录」。
+# 所以必须先 cd 进解包目录，再把原 boot.img 作为第一个参数。
+# （不带 -n：保留原 boot.img 内嵌的 vbmeta，AVB 链不动）
+cd "$WORK"
+"$MAGISKBOOT" repack "$BOOTIMG" "$OUTPUT"
 
 echo
 echo "== 结果 =="
