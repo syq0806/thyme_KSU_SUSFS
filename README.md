@@ -592,6 +592,156 @@ install fd for manager: 10173
 
 对应 `fix-ksun-4.19.sh` 第 7 步。
 
+#### (8) syscall-table 模式漏了 `read`：ksud 开机阶段从不执行（**第六个缺陷，装 Zygisk 才暴露**）
+
+这个缺陷的隐蔽程度比前五个都高 —— **root 完全正常、NoMount 完全正常、manager 显示「工作中」，
+但所有模块脚本一个都不跑**。
+
+KernelSU 启动 `ksud` 开机阶段的机制是 **rc 注入**。`runtime/ksud_integration.c` 里有一段：
+
+```c
+static const char KERNEL_SU_RC[] =
+    "\n"
+    "on post-fs-data\n"
+    "    start logd\n"
+    "    exec u:r:" KERNEL_SU_DOMAIN ":s0 root -- " KSUD_PATH " post-fs-data\n"
+    "\n"
+    "on nonencrypted\n"
+    "    exec ... -- " KSUD_PATH " services\n"
+    ...
+```
+
+它**不是**靠 execve 改写，而是靠 hook init 读 `init.rc` 的那一次 `read(2)`，
+把上面这段追加到 rc 内容末尾，让 init 自己去 exec ksud（见 `read_proxy()` /
+`ksu_apply_init_rc_proxy()` / `ksu_handle_sys_read()`）。
+
+上游有两条实现路径：
+
+| 构建模式 | read 拦截方式 |
+|---|---|
+| kprobe（GKI） | `sys_read` 的 kprobe → `ksu_handle_sys_read(fd)` |
+| 手工 hook（非 GKI 源码改） | `fs/read_write.c` 里直接调 `ksu_handle_vfs_read()` |
+
+而 `CONFIG_KSU_SYSCALL_TABLE_HOOK` 是**第三条路** —— 只替换 `sys_call_table` 里的表项。
+上游 `hooks[]` 里只有 4 个：
+
+```c
+{ __NR_execve, ... }, { __NR_execveat, ... },
+{ __NR_faccessat, ... }, { __NR_newfstatat, ... }
+```
+
+**`read` 不在其中**，两条 read 拦截路径都没走到。于是：
+
+```
+init 读 init.rc        -> 没人往里面追加 KERNEL_SU_RC
+                       -> init 永远看不到 "exec ... ksud post-fs-data"
+                       -> ksud post-fs-data 从不执行
+                       -> sepolicy.rule 不应用、模块脚本一个不跑
+                       -> Zygisk Next / LSPosed / HMA 全部不可用
+```
+
+真机证据（2026-12-14，这台 thyme）：
+
+```
+# ksud 自己的日志目录，停在上一次手动触发的时刻，说明开机没跑
+/data/adb/ksu/log/dmesg.log   2026-12-14 16:39
+/data/adb/ksu/log/logcat.log  2026-12-14 16:39
+
+# modules_update 里的新模块始终没合并，/data/adb/modules/<id>/ 只有 module.prop + update
+/data/adb/modules/zygisksu/{module.prop, update}
+/data/adb/modules_update/zygisksu/{bin/,post-fs-data.sh,sepolicy.rule,...}
+
+# Zygisk Next 自己诊断
+$ cd /data/adb/modules/zygisksu && ./bin/zygiskd status
+err:❌ Could not connect to service!
+
+# 而内核侧一切正常
+KernelSU: sth: 6/6 syscalls hooked
+KernelSU: sth: init second_stage executed
+KernelSU: Crowning manager: com.rifsxd.ksunext(uid=10173)
+KernelSU: install fd for manager: 10173
+```
+
+**为什么极难发现**：root 是纯内核侧（sucompat + supercall），manager 识别是 fsnotify，
+NoMount 是 `CONFIG_NOMOUNT=y` 内建 —— 三者全都不依赖 ksud。只有装 Zygisk / LSPosed
+这种「必须靠模块脚本在开机早期拉守护进程」的东西才会撞上。
+
+**修法**：把 `read` 也挂进 `sys_call_table`，转调上游现成的 `ksu_handle_sys_read()`：
+
+```c
+static long ksu_sth_read(const struct pt_regs *regs)
+{
+	ksu_handle_sys_read((unsigned int)PT_REGS_PARM1(regs));
+	return ksu_sth_call_orig(__NR_read, regs);
+}
+```
+
+性能上完全可接受 —— `is_init_rc()` 的第一行就是 `strcmp(current->comm, "init")`，
+非 init 进程只多一次字符串比较就返回。
+
+修好后 `sth: 6/6` 会变成 **`sth: 7/7`**，这也是 `verify-ksun.sh` 现在用来判定
+「模块阶段是否真的在跑」的标志。
+
+对应 `fix-ksun-4.19.sh` 第 9 步。
+
+#### (9) 补了 `read` 还不够：缺 `fstat` 的 st_size 篡改，rc 注入仍不闭环（**第七个缺陷，真机才暴露**）
+
+第 8 条补的 `read` 钩子只完成了 rc 注入链路的**三分之一**。刷入真机后日志是：
+
+```
+[2.162] KernelSU: read init.rc, comm: init, rc_count: 355, module_rc: 0
+```
+
+`read init.rc` 出现了，说明 `read` 钩子确实命中、`f_op` 也确实被换成了代理 `read_proxy`。
+但之后**再也没有任何 `read_proxy: append` 日志**，ksud 开机阶段依旧不执行。
+
+根因藏在 init 读文件的流程里。上游 kprobe 模式的 rc 注入是**三个 hook 点协同**：
+
+| # | hook 点 | 作用 |
+|---|---|---|
+| 1 | `sys_read` kprobe | 识别 init 读 init.rc，把该文件的 `f_op` 换成代理 `read_proxy` |
+| 2 | `sys_newfstat` kretprobe | 在 fstat 返回后把 `st_size` 篡改成 `原值 + ksu_rc_len` |
+| 3 | 代理 `read_proxy` | init 读到「假 EOF」时，追加 KERNEL_SU_RC 内容 |
+
+Android init 读 init.rc 用的是 libbase 的 `ReadFileToString`：先 `fstat(fd, &st)` 拿
+`st_size`（58412 字节），再按这个大小去 `read`。**如果第 2 步不把 st_size 改大，
+init 读到 58412 字节就停了，`read_proxy` 的「读到 EOF 就追加」分支永远触发不到。**
+
+而 kprobe 模式 hook 的是 `__arm64_sys_newfstat`（`fstat`，`__NR_newfstat`=80），
+**不是** `newfstatat`。syscall-table 模式的 `newfstatat` 钩子只做 sucompat
+（`ksu_handle_stat` 把 su 路径重定向到 sh），根本没有 fstat 的 st_size 篡改逻辑。
+所以上游这套 syscall-table 模式自始至终就没实现过完整的 rc 注入。
+
+**修法**：把 `fstat` 也挂进 `sys_call_table`，先调原 fstat，再转调上游现成的
+`ksu_handle_newfstat_ret()`（它在 `ksud_integration.c` 里定义但没导出头文件，需手动
+extern）：
+
+```c
+static long ksu_sth_fstat(const struct pt_regs *regs)
+{
+	long ret = ksu_sth_call_orig(__NR_newfstat, regs);
+	if (ret == 0) {
+		unsigned int fd = (unsigned int)PT_REGS_PARM1(regs);
+		struct stat __user *statbuf = (struct stat __user *)PT_REGS_PARM2(regs);
+		ksu_handle_newfstat_ret(&fd, &statbuf);
+	}
+	return ret;
+}
+```
+
+`ksu_handle_newfstat_ret()` 内部第一行就是 `is_init(current_cred())` 判断，非 init
+进程只多一次判断就返回，全局开销可忽略。
+
+修好后 `sth: 7/7` 会变成 **`sth: 8/8`**。闭环成功的标志是开机日志里出现：
+
+```
+read init.rc, comm: init, rc_count: 355, module_rc: 0
+sys_newfstat: adding ksu_rc_len: 58412 -> 58767    <- fstat 篡改生效
+read_proxy: append ...                               <- init 读到假 EOF，追加 rc
+```
+
+对应 `fix-ksun-4.19.sh` 第 10 步。
+
 ---
 
 ## 三、三条铁律（缺一条就变砖）

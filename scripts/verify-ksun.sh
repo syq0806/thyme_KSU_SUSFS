@@ -121,15 +121,18 @@ if [ "$(id -u)" = "0" ] || [ -n "$(klog 2>/dev/null | head -1)" ]; then
   echo "  -- syscall-table 钩子完整性（本工程的关键修复点）--"
   # 上游 legacy 分支的 syscall-table 模式原本只接管 4 个系统调用，
   # 漏掉了 manager 必需的 setresuid 与 reboot（-> 6/6），
-  # 后来又发现还漏了 read（-> 7/7）：没有 read 钩子 init.rc 注入不会发生，
-  # ksud 的开机阶段从不执行，所有模块脚本（Zygisk / LSPosed）都不跑。
-  if klog | grep -q "sth: 7/7 syscalls hooked"; then
-    ok "syscall-table 钩子 7/7（含 setresuid + reboot + read）"
+  # 又漏了 read（-> 7/7）：没有 read 钩子 init.rc 注入不会发生，
+  # 再漏了 fstat（-> 8/8）：没有 fstat 钩子 st_size 不篡改，init 读到
+  # 原文件末尾就停，read_proxy 永远触发不到 EOF 追加，rc 注入仍不闭环。
+  if klog | grep -q "sth: 8/8 syscalls hooked"; then
+    ok "syscall-table 钩子 8/8（含 setresuid + reboot + read + fstat）"
+  elif klog | grep -q "sth: 7/7 syscalls hooked"; then
+    bad "只有 7/7 —— fstat 钩子缺失，st_size 不篡改，ksud 开机阶段仍不执行"
   elif klog | grep -q "sth: 6/6 syscalls hooked"; then
-    bad "只有 6/6 —— read 钩子缺失，ksud 开机阶段不会执行，Zygisk/模块全部不可用"
+    bad "只有 6/6 —— read/fstat 钩子都缺失，ksud 开机阶段不会执行，Zygisk/模块全部不可用"
   elif klog | grep -q "sth: [0-9]*/[0-9]* syscalls hooked"; then
     klog | grep -o "sth: [0-9]*/[0-9]* syscalls hooked" | head -1 | sed 's/^/    /'
-    bad "钩子数量不足 7 —— 缺 setresuid/reboot/read 中至少一个"
+    bad "钩子数量不足 8 —— 缺 setresuid/reboot/read/fstat 中至少一个"
   else
     bad "dmesg 里没有 'sth: N/M syscalls hooked' —— syscall-table 钩子根本没生效"
   fi
@@ -156,6 +159,31 @@ if [ "$(id -u)" = "0" ] || [ -n "$(klog 2>/dev/null | head -1)" ]; then
     ok "zygote 探测命中 —— fsnotify 观察器已注册（manager 识别的触发器就位）"
   else
     bad "没有 'sth: exec zygote' —— fsnotify 观察器没注册，manager 永远识别不出来"
+  fi
+
+  echo
+  echo "  -- rc 注入闭环（本工程的第五个修复点：read + fstat 协同）--"
+  # read 钩子替换 f_op 为代理，fstat 钩子篡改 st_size；两者缺一，init 都
+  # 读不到注入的 rc。闭环成功的标志是 init 读到 EOF 后触发 read_proxy 追加：
+  #   [x.xxx] KernelSU: read init.rc, comm: init, rc_count: 355, module_rc: 0
+  #   [x.xxx] KernelSU: read_proxy: append ...（或 read_iter_proxy: append）
+  #   [x.xxx] KernelSU: sys_newfstat: adding ksu_rc_len: 58412 -> 58767
+  if klog | grep -q "read init.rc"; then
+    ok "read 钩子命中 init 读 init.rc（rc 注入起点）"
+  else
+    bad "没有 'read init.rc' —— read 钩子没命中，rc 注入从未开始"
+  fi
+  if klog | grep -qE "read_proxy: append|read_iter_proxy: append"; then
+    klog | grep -E "read_proxy: append|read_iter_proxy: append" | head -2 | sed 's/^/    /'
+    ok "read_proxy 追加了 rc 内容 —— init 会执行 ksud post-fs-data"
+  else
+    info "没有 'read_proxy: append' —— 若同机有 'read init.rc' 却无此条，说明 fstat 的 st_size 篡改没生效"
+  fi
+  if klog | grep -q "adding ksu_rc_len"; then
+    klog | grep "adding ksu_rc_len" | head -1 | sed 's/^/    /'
+    ok "fstat 钩子篡改了 init.rc 的 st_size（rc 注入闭环）"
+  else
+    info "没有 'adding ksu_rc_len' —— fstat 钩子没命中 init.rc 的 fstat"
   fi
 
   echo

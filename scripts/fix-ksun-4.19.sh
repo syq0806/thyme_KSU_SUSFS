@@ -868,4 +868,103 @@ else
   info "找不到 syscall_table_hook.c，跳过第 9 步"
 fi
 
-echo "  [fix] 9. 全部 4.19 兼容性修补完成"
+# ============================================================================
+# 第 10 步：补 fstat 钩子 —— 篡改 init.rc 的 st_size，让 init 读满注入的 rc
+# ============================================================================
+# 第 9 步补的 read 钩子只完成了 rc 注入链路的三分之一：
+#   read 钩子 -> 识别 init 读 init.rc，把该文件的 f_op 换成代理 read_proxy。
+# 但 read_proxy 只在「读到 EOF」之后才追加那段 rc 内容，而 init 读 init.rc
+# 之前会先 fstat(fd, &st) 拿 st_size，按这个大小去 read —— 读到原文件末尾
+# （58412 字节）就停了，永远触发不到 read_proxy 的「EOF 追加」分支。
+#
+# 上游 kprobe 模式的完整链路是三个 hook 点协同：
+#   1. sys_read  kprobe       -> ksu_handle_sys_read()    替换 f_op 为代理
+#   2. sys_newfstat kretprobe -> sys_fstat_handler_post() 篡改 st_size += ksu_rc_len
+#   3. 代理 read_proxy        -> init 读到「假 EOF」时追加 rc
+# 其中第 2 步 hook 的是 __arm64_sys_newfstat（fstat, __NR_newfstat=80），
+# 而不是 newfstatat。syscall-table 模式里 newfstatat 钩子只做 sucompat
+# （ksu_handle_stat 把 su 路径重定向到 sh），根本没有 fstat 的 st_size 篡改。
+#
+# 真机证据（2026-12-14，第 9 步刷入后）：
+#   [2.162] KernelSU: read init.rc, comm: init, rc_count: 355, module_rc: 0
+#   （read 钩子生效了，识别到 init.rc）
+#   但之后没有任何 read_proxy: append 日志 —— 因为 init 读到 58412 就停了。
+#   结果 ksud 开机阶段依然不执行，Zygisk Next 依然 "Could not connect to service!"。
+#
+# 修法：把 fstat（__NR_newfstat）也挂进 sys_call_table，在调完原 fstat 后
+# 转调上游现成的 ksu_handle_newfstat_ret()，把 init.rc 的 st_size 改成
+# 原值 + ksu_rc_len + module_rc_len。ksu_handle_newfstat_ret() 内部第一行
+# 就是 is_init(current_cred()) 判断，非 init 进程开销可忽略。
+if [ -f "$KSU/hook/syscall_table_hook.c" ]; then
+  ( cd "$KTREE" && python3 - <<'PYEOF'
+p = 'KernelSU-Next/kernel/hook/syscall_table_hook.c'
+s = open(p, encoding='utf-8').read()
+
+MARK = 'NOTE(thyme-4.19): 补 fstat 钩子'
+if MARK in s:
+    print("  [fix] syscall_table_hook.c: fstat 钩子已存在，跳过")
+else:
+    # --- 10.1 声明 ksu_handle_newfstat_ret ---
+    # 该函数在 ksud_integration.c 里定义但未导出到任何头文件，
+    # 需要在这里手动 extern 声明。签名：
+    #   void ksu_handle_newfstat_ret(unsigned int *fd, struct stat __user **statbuf_ptr);
+    DECL_ANCHOR = 'extern void ksu_handle_sys_read(unsigned int fd);\n'
+    DECL_NEW = (DECL_ANCHOR +
+                '/* NOTE(thyme-4.19): 补 fstat 钩子。\n'
+                ' * 上游 kprobe 模式靠 kretprobe 挂在 __arm64_sys_newfstat 返回后，\n'
+                ' * 把 init.rc 的 st_size 改成 原值 + ksu_rc_len + module_rc_len，\n'
+                ' * 这样 init 会继续读到 read_proxy 追加的那段 rc。\n'
+                ' * syscall-table 模式没有这个 hook，这里手动补上。\n'
+                ' */\n'
+                'extern void ksu_handle_newfstat_ret(unsigned int *fd,\n'
+                '                                   struct stat __user **statbuf_ptr);\n')
+    if DECL_ANCHOR not in s:
+        print("  [fix] ❌ syscall_table_hook.c: 找不到 ksu_handle_sys_read 声明锚点")
+        raise SystemExit(1)
+    s = s.replace(DECL_ANCHOR, DECL_NEW, 1)
+
+    # --- 10.2 加 fstat 的 wrapper ---
+    WRAP_ANCHOR = 'void __init ksu_syscall_table_hook_init(void)\n'
+    WRAP_NEW = ('#ifdef __NR_newfstat\n'
+                '/* NOTE(thyme-4.19): 补 fstat 钩子，见文件头说明。\n'
+                ' * 先调原 fstat，再对 init 进程的 init.rc 篡改返回的 st_size，\n'
+                ' * 让 init 以为文件更大、继续读，从而触发 read_proxy 追加 rc。\n'
+                ' */\n'
+                'static long ksu_sth_fstat(const struct pt_regs *regs)\n'
+                '{\n'
+                '\tlong ret = ksu_sth_call_orig(__NR_newfstat, regs);\n'
+                '\tif (ret == 0) {\n'
+                '\t\tunsigned int fd = (unsigned int)PT_REGS_PARM1(regs);\n'
+                '\t\tstruct stat __user *statbuf =\n'
+                '\t\t\t(struct stat __user *)PT_REGS_PARM2(regs);\n'
+                '\t\tksu_handle_newfstat_ret(&fd, &statbuf);\n'
+                '\t}\n'
+                '\treturn ret;\n'
+                '}\n'
+                '#endif\n'
+                '\n' + WRAP_ANCHOR)
+    if WRAP_ANCHOR not in s:
+        print("  [fix] ❌ syscall_table_hook.c: 找不到 ksu_syscall_table_hook_init 锚点")
+        raise SystemExit(1)
+    s = s.replace(WRAP_ANCHOR, WRAP_NEW, 1)
+
+    # --- 10.3 挂进 hooks[] ---
+    HOOK_ANCHOR = '\t} hooks[] = {\n'
+    HOOK_NEW = (HOOK_ANCHOR +
+                '#ifdef __NR_newfstat\n'
+                '\t\t{ __NR_newfstat, ksu_sth_fstat },\n'
+                '#endif\n')
+    if HOOK_ANCHOR not in s:
+        print("  [fix] ❌ syscall_table_hook.c: 找不到 hooks[] 锚点")
+        raise SystemExit(1)
+    s = s.replace(HOOK_ANCHOR, HOOK_NEW, 1)
+
+    open(p, 'w', encoding='utf-8').write(s)
+    print("  [fix] ✅ syscall_table_hook.c: 补上 fstat 钩子（st_size 篡改 / rc 注入闭环）")
+PYEOF
+  )
+else
+  info "找不到 syscall_table_hook.c，跳过第 10 步"
+fi
+
+echo "  [fix] 10. 全部 4.19 兼容性修补完成"
