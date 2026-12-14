@@ -260,7 +260,7 @@ static long ksu_sth_setresuid(const struct pt_regs *regs)
 	uid_t ruid = (uid_t)PT_REGS_PARM1(regs);
 	uid_t euid = (uid_t)PT_REGS_PARM2(regs);
 	uid_t suid = (uid_t)PT_REGS_PARM3(regs);
-	ksu_handle_setresuid(current_uid().val, euid);
+	ksu_handle_setresuid(current_uid().val, ruid);
 	return ksu_sth_call_orig(__NR_setresuid, regs);
 }
 #endif
@@ -289,6 +289,81 @@ static long ksu_sth_reboot(const struct pt_regs *regs)
 `vmlinux` 里 `ksu_sth_setresuid` / `ksu_sth_reboot` / `ksu_handle_sys_reboot` /
 `ksu_handle_setresuid` / `__arm64_sys_reboot` / `__arm64_sys_setresuid` 六个符号齐全，
 这六项也是流水线里的硬校验。
+
+> `setresuid` 的第二个参数取 **`PT_REGS_PARM1`（ruid）**，与 kprobes 模式的参考实现
+> （`hook_manager.c` 的 `ksu_sys_enter_handler`）**逐字一致**。
+> AOSP zygote 调的是 `setresuid(uid, uid, uid)`，三个参数相同，
+> 所以 PARM1/PARM2/PARM3 实际等价，但对齐上游可以消除一切疑虑。
+>
+> `PT_REGS_PARM*` 不是内核自带的宏 —— KSUN 在
+> `KernelSU-Next/kernel/include/arch.h` 里自己定义了一套
+> （arm64：PARM1/2/3 = `regs[0]`/`regs[1]`/`regs[2]`，第 4 个参数是 `regs[3]`）。
+
+> ⚠️ **校验这一步本身踩过 SIGPIPE 的坑**：最初写成
+> `echo "$nmout" | grep -qE " [tT] ${sym}"`，在 GitHub runner 上
+> （bash 默认 `set -o pipefail`）一旦 grep 命中就提前退出，
+> 上游 `echo` 收到 SIGPIPE → 管道返回 141 → 被误判成「符号缺失」。
+> 更坑的是**逻辑正好反了**：真缺符号时 grep 会读完整个输入、返回 1，反而判为通过。
+> 现在改成 `llvm-nm > out/vmlinux.nm` 后 `grep -q out/vmlinux.nm`，不经过管道。
+> 同样的坑在 `strings "$img" | grep -q` 上也踩过一次。
+
+##### manager 侧的握手链路（已对 manager APK 逐字节反汇编核实）
+
+要确认这两个钩子真的够，必须先搞清 manager 到底怎么跟内核对话。
+把 `KernelSU_Next_manager_uapi6.apk` 解开后：
+
+* `lib/arm64-v8a/libkernelsu.so`（13.8 KB，manager 的 JNI）导出 27 个
+  `Java_com_rifsxd_ksunext_Natives_*`，**里面没有 `setresuid`**；
+* `lib/arm64-v8a/libksud.so`（8.4 MB）里能直接找到
+  `mov w8, #0x8e`（142 = `__NR_reboot`）+ `svc #0`，
+  紧挨着 `0xDEADBEEF` / `0xCAFEBABE` 两个魔数；
+* APK 里**没有独立的 ksud 可执行文件**，只有 `libksud.so` ——
+  说明 ksud 是被 manager 进程**在进程内加载**的。
+
+于是完整链路是：
+
+| 步 | 谁做 | 做什么 | 依赖哪个钩子 |
+|---|---|---|---|
+| 1 | 内核 | 开机扫描 `/data/system/packages`（`throne_tracker`），按包名认出 manager，记下它的 uid（`ksu_set_manager_appid`） | — |
+| 2 | 内核 | zygote fork 出 manager 进程，子进程调 `setresuid(uid,uid,uid)` → 命中钩子 → `disable_seccomp()` + 装 `[ksu_driver]` fd | **`setresuid`** |
+| 3 | manager | 进程内 `libksud.so` 调 `reboot(0xDEADBEEF, 0xCAFEBABE, 0, &fd)` → 内核 `ksu_handle_sys_reboot()` → `task_work` 把 fd 写回用户态 | **`reboot`** |
+| 4 | manager | `libkernelsu.so` 的 `scan_driver_fd()` 扫 `/proc/self/fd` 找到名为 `[ksu_driver]` 的 fd，之后全部走 `ioctl(KSU_IOCTL_*)` | — |
+
+第 2 步的 `disable_seccomp()` 不是可选项。AOSP 的 zygote 在
+`core/jni/com_android_internal_os_Zygote.cpp` 里是**先装 app 域的 seccomp 过滤器、
+再调 `setresuid`**：
+
+```cpp
+SetUpSeccompFilter(uid, is_child_zygote);      // 先装 seccomp
+if (setresuid(uid, uid, uid) == -1) { ... }     // 后切 uid
+```
+
+所以此刻解除 seccomp，正好放行第 3 步的 `reboot` supercall ——
+**少了 `setresuid` 钩子，第 3 步会被 seccomp 拦掉；
+少了 `reboot` 钩子，第 3 步根本没人应答。两个缺一不可。**
+
+`is_manager()` 的判定是 `ksu_manager_appid == current_uid().val % 100000`，
+`allowed_for_su()` = `is_manager() || ksu_is_allow_uid_for_current(uid)`，
+所以第 3 步里 `ksu_handle_sys_reboot()` 的
+`current_uid().val != 0 && !allowed_for_su()` 这个前置检查也能过。
+
+##### manager 与内核的 ABI 兼容性（已逐项核对）
+
+| 项 | legacy 内核 | dev @ `b810f4c6` manager | 结论 |
+|---|---|---|---|
+| `KERNEL_SU_UAPI_VERSION` | `#define ... 6` | `static const __u32 ... = 6` | ✅ 相等 |
+| `KSU_INSTALL_MAGIC1/2` | `0xDEADBEEF` / `0xCAFEBABE` | 同 | ✅ |
+| `struct ksu_get_info_cmd` | 4 个 `__u32` | 同 | ✅ 布局一致 |
+| `KSU_IOCTL_*` 号 | 1–22、98、99 | 同（dev 多一个 `CHECK_FASTBOOTD`=23，legacy 不支持只会返回 `-EINVAL`） | ✅ |
+| `uapi/app_profile.h` 等其余头 | — | 仅差一行 SPDX 注释 | ✅ |
+
+`uapi/supercall.h` 两边的差异只有「`#define` vs `static const __u32`」这种写法差别，
+数值全部相同 —— 所以 **uapi 数字相等就足够**，不需要额外的 ABI 适配。
+
+> manager 侧还留了一条 `prctl(0xDEADBEEF, 2, &version, &flags, &result)`
+> 的兜底路径（`legacy_get_info()`），legacy 内核**没有**实现 prctl 版 supercall。
+> 但那条路径只在「拿不到 fd」时才会走，而第 3 步成功就有 fd、走 ioctl 正常通路，
+> 所以不影响。
 
 ---
 

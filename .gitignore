@@ -13,3 +13,5 @@ ci-out/
 
 # 本地分析临时产物
 .tmpso/
+.watch-run.txt
+.localbuild.log
