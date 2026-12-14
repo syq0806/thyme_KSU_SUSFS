@@ -211,6 +211,85 @@ ld.lld: error: undefined symbol: path_umount
 
 **已实测：修补后整个内核 42 个 KSUN 对象 + NoMount 全部零错误编译通过。**
 
+#### (3) syscall-table hook 模式漏了 `setresuid` 与 `reboot`（**最致命的一个**）
+
+KSUN legacy 的 hook 模式是三选一（Kconfig 的 `choice`）：
+
+```kconfig
+choice
+	depends on KSU && !KSU_MANUAL_HOOK
+	default KSU_KPROBES_HOOK
+config KSU_KPROBES_HOOK          # tracepoint + kretprobe
+config KSU_SYSCALL_TABLE_HOOK    # 直接改 sys_call_table
+endchoice
+```
+
+4.19 非 GKI 我们选 `CONFIG_KSU_SYSCALL_TABLE_HOOK`。**但逐行核对 legacy 源码后发现，
+这个模式只接管了 4 个系统调用（execve / execveat / faccessat / newfstatat），
+漏掉了两个**必需**的钩子**：
+
+| 漏掉的钩子 | 作用 | 后果 |
+|---|---|---|
+| `setresuid` | manager 拿到 driver fd 的唯一路径：`setuid_hook.c` 里 `is_uid_manager(new_uid)` → `disable_seccomp()` + `ksu_install_fd()` | manager 连不上内核 → **root 完全不成立** |
+| `reboot` | supercall 通道：`supercall.c` 的 `ksu_handle_sys_reboot()` **只**被 `reboot_handler_pre()`（一个 kprobe）调用，而那个 kprobe 被 `#ifdef KSU_KPROBES_HOOK` 包着 | supercall 通道不存在 → manager 连 fd 都拿不到 |
+
+kprobes 模式下这两个钩子分别由 syscall tracepoint（`__NR_setresuid` 分支）和
+reboot kprobe 提供，所以 kprobes 模式是完整的；**table 模式是半成品**。
+
+> 这个缺陷极其隐蔽：内核能编译、能启动、`dmesg` 里能看到
+> `KernelSU: welcome to KernelSU version 33327`，但**装上 manager 后它永远显示
+> 「未连接」**，`su` 也用不了 —— 所有静态检查都发现不了，只有真机才暴露。
+
+**为什么不用 kprobes 模式**：它依赖 `TIF_SYSCALL_TRACEPOINT` 这个**按线程**的标志，
+只有被 `ksu_set_task_tracepoint_flag()` 标记过的线程 tracepoint 才会触发。
+而开机时的批量标记走 `kretprobe("syscall_regfunc")` —— `syscall_regfunc` 是
+**5.10 才引入**的符号，4.19 上注册必然失败（`init_kretprobe()` 返回 NULL），
+于是 zygote 永远不会被标记 → manager 启动时的 `setresuid` 不被捕获 → 死锁。
+
+（4.19 arm64 的 tracepoint 机制本身是好的：`syscall_trace_enter()` 传的是真实可写的
+`pt_regs`，且在 `invoke_syscall()` 之前触发。问题只出在「谁来设置那个按线程的标志」。）
+
+**所以采取的方案**：`scripts/fix-ksun-4.19.sh` 第 4 步把这两个钩子补进
+`hook/syscall_table_hook.c`，复用现成的 `ksu_sth_patch()` / `ksu_sth_call_orig()` 机制，
+语义与 kprobes 模式严格对齐：
+
+```c
+#ifdef __NR_setresuid
+static long ksu_sth_setresuid(const struct pt_regs *regs)
+{
+	uid_t ruid = (uid_t)PT_REGS_PARM1(regs);
+	uid_t euid = (uid_t)PT_REGS_PARM2(regs);
+	uid_t suid = (uid_t)PT_REGS_PARM3(regs);
+	ksu_handle_setresuid(current_uid().val, euid);
+	return ksu_sth_call_orig(__NR_setresuid, regs);
+}
+#endif
+
+#ifdef __NR_reboot
+static long ksu_sth_reboot(const struct pt_regs *regs)
+{
+	int magic1 = (int)PT_REGS_PARM1(regs);
+	int magic2 = (int)PT_REGS_PARM2(regs);
+	unsigned int cmd = (unsigned int)PT_REGS_PARM3(regs);
+	unsigned long arg4 = (unsigned long)PT_REGS_SYSCALL_PARM4(regs);
+	ksu_handle_sys_reboot(magic1, magic2, cmd, (void __user **)&arg4);
+	return ksu_sth_call_orig(__NR_reboot, regs);
+}
+#endif
+```
+
+`sys_call_table` 的钩子**全局无条件生效**，不依赖线程标记，这才是在 4.19 上确定的方案。
+
+补上后 `hooks[]` 有 6 项，运行时日志应为 `sth: 6/6 syscalls hooked`。
+处理完都会继续调用原系统调用，所以正常重启、普通 `setresuid` 完全不受影响
+（KSUN 魔法的 reboot 调用会落到真正的 reboot 实现，因 magic 不匹配 / 无
+`CAP_SYS_BOOT` 返回 `-EINVAL`/`-EPERM`，不会误重启）。
+
+**已实测**：本地用 CI 同款 clang r596125 重新编译通过（`EXIT=0`），
+`vmlinux` 里 `ksu_sth_setresuid` / `ksu_sth_reboot` / `ksu_handle_sys_reboot` /
+`ksu_handle_setresuid` / `__arm64_sys_reboot` / `__arm64_sys_setresuid` 六个符号齐全，
+这六项也是流水线里的硬校验。
+
 ---
 
 ## 三、三条铁律（缺一条就变砖）
@@ -645,8 +724,9 @@ adb shell su -c /data/adb/modules/nomount/bin/nm version
 ```
 .github/workflows/build-kernel.yml   编译流水线
 scripts/integrate.sh                 KSUN(legacy) + NoMount 集成
-scripts/fix-ksun-4.19.sh             KSUN legacy 在 4.19 上的两处兼容性修补
-                                     （copy_to_kernel_nofault 宏 / path_umount 导出）
+scripts/fix-ksun-4.19.sh             KSUN legacy 在 4.19 上的三处兼容性修补
+                                     （copy_to_kernel_nofault 宏 / path_umount 导出 /
+                                      补上 table hook 缺失的 setresuid+reboot 钩子）
 scripts/fix-rejects.sh               手工适配 SUSFS 4.19 补丁的 3 个 .rej（SUSFS 阶段用）
 scripts/fix-ksun-rejects.sh          SUSFS ↔ KSUN 适配占位（SUSFS 阶段用）
 scripts/pack-boot.sh                 用 magiskboot 把 Image 塞进原厂 boot.img（WSL 里跑）
@@ -681,6 +761,7 @@ docs/SUSFS-KSUN-适配.md               SUSFS × KernelSU-Next 的适配可行�
 | 编译器 | `CONFIG_CC_VERSION_TEXT` 含 `r596125` |
 | 产物 | `out/include/config/kernel.release` == 期望值 |
 | 编入校验 | Image 里必须能找到 `KernelSU: welcome to KernelSU version <n>` 与 `NoMount: Loaded successfully` |
+| hook 完整性 | `vmlinux` 里必须有 `ksu_sth_setresuid` / `ksu_sth_reboot` / `ksu_handle_sys_reboot` / `ksu_handle_setresuid` / `__arm64_sys_reboot` / `__arm64_sys_setresuid`（缺任何一个 manager 都拿不到 fd，root 不成立）|
 | manager 签名 | `manager.apk` 的证书 (size, sha256) 必须等于内核 `kernel/Kbuild` 里的 `KSU_NEXT_MANAGER_SIZE` / `KSU_NEXT_MANAGER_HASH`（期望值直接从源码读，上游改常量也会被挡住）|
 | manager uapi | `manager.apk` 的 `managerUAPIVersion` 必须等于内核 `uapi/supercall.h` 里的 `KERNEL_SU_UAPI_VERSION`（legacy = 6），否则 manager 降级 |
 | Release 资产 | `AK3_thyme_KSUN_NoMount.zip` + `Image` + `manager.apk` + `NoMount-*-release-*.zip` 四个都要在 Release 里 |

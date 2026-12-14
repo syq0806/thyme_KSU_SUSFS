@@ -212,6 +212,26 @@ jobs:
             || { echo "::error::Image 中找不到 NoMount 特征，NoMount 未编入"; exit 1; }
           echo "  ✅ KSUN + NoMount 均已编入 Image"
 
+          echo "--- hook 完整性校验（syscall-table 模式）---"
+          # KSUN legacy 的 syscall-table hook 模式必须接管 setresuid 与 reboot：
+          #   setresuid -> manager 拿到 driver fd 的唯一路径
+          #              （setuid_hook.c: is_uid_manager -> disable_seccomp + ksu_install_fd）
+          #   reboot    -> supercall 通道（ksu_handle_sys_reboot 只被 reboot 钩子调用）
+          # 上游 legacy 分支的 table 模式漏了这两个，scripts/fix-ksun-4.19.sh 第 4 步补上。
+          # 少了任何一个，manager 都拿不到 fd —— 内核能编译、能启动，但 root 完全不成立。
+          nmout=$(llvm-nm out/vmlinux 2>/dev/null || true)
+          [ -n "$nmout" ] || { echo "::error::llvm-nm 读不出 vmlinux 符号"; exit 1; }
+          for sym in ksu_sth_setresuid ksu_sth_reboot \
+                     ksu_handle_sys_reboot ksu_handle_setresuid \
+                     __arm64_sys_reboot __arm64_sys_setresuid; do
+            if ! echo "$nmout" | grep -qE " [tT] ${sym}(\.|$)"; then
+              echo "::error::vmlinux 里缺少 $sym —— setresuid/reboot 钩子没编进去，manager 拿不到 fd"
+              exit 1
+            fi
+            echo "  ✅ $sym"
+          done
+          echo "  ✅ setresuid + reboot 两个钩子都在（运行时日志应为 sth: 6/6 syscalls hooked）"
+
       - name: "📱 Fetch KernelSU-Next manager APK"
         env:
           GH_TOKEN: ${{ github.token }}

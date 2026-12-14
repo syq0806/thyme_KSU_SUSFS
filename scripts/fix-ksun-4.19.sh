@@ -117,4 +117,208 @@ fi
 #
 # 已实测：走这条回退路径后整个内核编译 + 链接全部通过。
 
+# ---------- 4. 补全 syscall-table hook 模式缺失的两个钩子 ----------
+#
+# 【问题】KSUN legacy 的 hook 模式三选一（Kconfig 的 choice）：
+#
+#     choice
+#         depends on KSU && !KSU_MANUAL_HOOK
+#         default KSU_KPROBES_HOOK
+#     config KSU_KPROBES_HOOK          # tracepoint + kretprobe
+#     config KSU_SYSCALL_TABLE_HOOK    # 直接改 sys_call_table
+#     endchoice
+#
+# 我们选的是 CONFIG_KSU_SYSCALL_TABLE_HOOK（4.19 非 GKI 的正解）。
+# 但逐行核对 legacy 分支源码后发现，这个模式**漏掉了两个必需的钩子**：
+#
+#   (1) setresuid —— hook/setuid_hook.c 的 ksu_handle_setresuid()
+#       kprobes 模式下由 hook_manager.c 的 syscall tracepoint 触发
+#       （ksu_sys_enter_handler 里对 __NR_setresuid 的分支）；
+#       syscall-table 模式下 hooks[] 里根本没有它。
+#       后果：manager 永远拿不到 driver fd（setuid_hook.c 里
+#       「is_uid_manager(new_uid) -> disable_seccomp() + ksu_install_fd()」
+#       这条路径根本不会执行）→ 管理器连不上内核 → root 不成立。
+#
+#   (2) reboot —— supercall 通道
+#       supercall/supercall.c 里 ksu_handle_sys_reboot() **只**被
+#       reboot_handler_pre()（一个 kprobe）调用，而那个 kprobe 被
+#       #ifdef KSU_KPROBES_HOOK 包着。
+#       后果：supercall 通道不存在，manager 连 fd 都拿不到。
+#
+# 补充说明：ksu_handle_sys_reboot() 的实现存在于 supercall/supercall.c，
+# 但**没有头文件声明**，所以这里同时给 supercall/supercall.h 补上声明。
+#
+# 【为什么不用 kprobes 模式】
+# kprobes 模式本身在 4.19 上是能用的（4.19 arm64 的 syscall_trace_enter()
+# 传的是真实可写的 pt_regs，且在 invoke_syscall() 之前触发），
+# 但它依赖 TIF_SYSCALL_TRACEPOINT 这个**按线程**的标志：
+# 只有被 ksu_set_task_tracepoint_flag() 标记过的线程，tracepoint 才会触发。
+# 而开机时的批量标记走的是 kretprobe("syscall_regfunc")，
+# syscall_regfunc 是 **5.10 才引入**的符号，4.19 上注册必然失败
+# （init_kretprobe 返回 NULL，标记不会发生）——
+# 于是 zygote 永远不被标记 → manager 启动时的 setresuid 不被捕获 → 死锁。
+#
+# 而 sys_call_table 的钩子是**全局、无条件**生效的，不依赖线程标记，
+# 所以「把两个钩子补到 table hook 里」是 4.19 上最确定的方案。
+#
+# 【语义与 kprobes 模式严格对齐】
+#   setresuid：old_uid = current_uid().val，new_uid = euid（与 tracepoint 版一致）
+#   reboot   ：magic1/magic2/cmd/arg 分别取 PT_REGS_PARM1/2/3/SYSCALL_PARM4
+#              （与 reboot_handler_pre 一致）
+# 两者处理完都会继续调用原系统调用，所以正常重启、普通 setresuid 不受影响。
+
+STH="$KSU/hook/syscall_table_hook.c"
+if [ -f "$STH" ] && grep -q 'ksu_sth_setresuid' "$STH"; then
+  info "syscall_table_hook.c 已补过 setresuid/reboot 钩子，跳过"
+elif [ -f "$STH" ]; then
+  ( cd "$KTREE" && python3 - <<'PYEOF'
+import sys
+
+sth = 'KernelSU-Next/kernel/hook/syscall_table_hook.c'
+hdr = 'KernelSU-Next/kernel/supercall/supercall.h'
+
+
+def patch(path, edits):
+    s = open(path, encoding='utf-8').read()
+    for old, new, what in edits:
+        if old not in s:
+            print(f'  [fix] ❌ {path}: 找不到锚点（{what}），补丁未应用')
+            sys.exit(1)
+        s = s.replace(old, new, 1)
+    open(path, 'w', encoding='utf-8').write(s)
+
+
+# ---------- 1) supercall.h：补 ksu_handle_sys_reboot 声明 ----------
+patch(hdr, [(
+    'void ksu_supercalls_init(void);\n'
+    'void ksu_supercalls_exit(void);\n'
+    '#endif // __KSU_H_SUPERCALL\n',
+    'void ksu_supercalls_init(void);\n'
+    'void ksu_supercalls_exit(void);\n'
+    '\n'
+    '// NOTE(thyme-4.19): syscall-table hook 模式也要用 reboot 系统调用承载 supercall，\n'
+    '// 这里把实现暴露给 hook/syscall_table_hook.c。\n'
+    'int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd,\n'
+    '                          void __user **arg);\n'
+    '#endif // __KSU_H_SUPERCALL\n',
+    'supercall.h 声明',
+)])
+
+# ---------- 2) syscall_table_hook.c ----------
+INC_OLD = '#include "runtime/ksud.h"\n'
+INC_NEW = (
+    '#include "runtime/ksud.h"\n'
+    '// NOTE(thyme-4.19): syscall-table 模式补上 setresuid / reboot 两个钩子，\n'
+    '// 原因与语义说明见本文件末尾的注释块。\n'
+    '#include "hook/setuid_hook.h"\n'
+    '#include "supercall/supercall.h"\n'
+)
+
+WRAP = '''// NOTE(thyme-4.19): 下面两个包装器补齐了 KSUN legacy 的 syscall-table hook 模式
+// 相对 kprobes 模式缺失的两个钩子（setresuid 与 reboot）。
+// 原因与语义说明见本文件末尾的注释块。
+
+#ifdef __NR_setresuid
+static long ksu_sth_setresuid(const struct pt_regs *regs)
+{
+	uid_t ruid = (uid_t)PT_REGS_PARM1(regs);
+	uid_t euid = (uid_t)PT_REGS_PARM2(regs);
+	uid_t suid = (uid_t)PT_REGS_PARM3(regs);
+
+	// 与 kprobes 模式（hook_manager.c 的 ksu_sys_enter_handler）严格一致：
+	// old_uid 用 current_uid()，new_uid 用 euid。
+	// 命中 manager 时会 disable_seccomp() + ksu_install_fd()，
+	// 这正是 manager 拿到 driver fd 的路径。
+	ksu_handle_setresuid(current_uid().val, euid);
+
+	return ksu_sth_call_orig(__NR_setresuid, regs);
+}
+#endif
+
+#ifdef __NR_reboot
+static long ksu_sth_reboot(const struct pt_regs *regs)
+{
+	int magic1 = (int)PT_REGS_PARM1(regs);
+	int magic2 = (int)PT_REGS_PARM2(regs);
+	unsigned int cmd = (unsigned int)PT_REGS_PARM3(regs);
+	unsigned long arg4 = (unsigned long)PT_REGS_SYSCALL_PARM4(regs);
+
+	// supercall 通道：KSUN 用 reboot 系统调用 + 魔法值传递命令。
+	// 非 KSUN 魔法的调用原样落到真正的 reboot 实现（正常重启）；
+	// KSUN 魔法的调用被就地处理，随后真正的 reboot 因为 magic 不匹配
+	// （或没有 CAP_SYS_BOOT）返回 -EINVAL/-EPERM，不会误重启。
+	ksu_handle_sys_reboot(magic1, magic2, cmd, (void __user **)&arg4);
+
+	return ksu_sth_call_orig(__NR_reboot, regs);
+}
+#endif
+
+'''
+
+INIT_OLD = 'void __init ksu_syscall_table_hook_init(void)\n{\n\tstruct {\n'
+INIT_NEW = WRAP + INIT_OLD
+
+HOOKS_OLD = (
+    '#ifdef __NR_newfstatat\n'
+    '\t\t{ __NR_newfstatat, ksu_sth_newfstatat },\n'
+    '#endif\n'
+    '\t};\n'
+)
+HOOKS_NEW = (
+    '#ifdef __NR_newfstatat\n'
+    '\t\t{ __NR_newfstatat, ksu_sth_newfstatat },\n'
+    '#endif\n'
+    '#ifdef __NR_setresuid\n'
+    '\t\t{ __NR_setresuid, ksu_sth_setresuid },\n'
+    '#endif\n'
+    '#ifdef __NR_reboot\n'
+    '\t\t{ __NR_reboot, ksu_sth_reboot },\n'
+    '#endif\n'
+    '\t};\n'
+)
+
+patch(sth, [
+    (INC_OLD, INC_NEW, 'include 段'),
+    (INIT_OLD, INIT_NEW, '两个包装器'),
+    (HOOKS_OLD, HOOKS_NEW, 'hooks[] 数组'),
+])
+
+# ---------- 3) 文件末尾说明 ----------
+s = open(sth, encoding='utf-8').read()
+if 'why-reboot-and-setresuid' not in s:
+    s += (
+        '\n'
+        '/* why-reboot-and-setresuid:\n'
+        ' *\n'
+        ' * KSUN legacy 的 syscall-table hook 模式原本只接管 execve / execveat /\n'
+        ' * faccessat / newfstatat 四个系统调用（用于 sucompat 与 adb_root），\n'
+        ' * 但漏掉了两个**必需**的钩子：\n'
+        ' *\n'
+        ' *   setresuid —— manager 拿到 driver fd 的唯一路径\n'
+        ' *       （setuid_hook.c: is_uid_manager(new_uid) -> disable_seccomp()\n'
+        ' *        + ksu_install_fd()）。kprobes 模式下由 syscall tracepoint 触发，\n'
+        ' *       table 模式下原本没有，manager 因此连不上内核。\n'
+        ' *\n'
+        ' *   reboot —— supercall 通道\n'
+        ' *       （supercall.c: ksu_handle_sys_reboot() 只被 reboot kprobe 调用，\n'
+        ' *        而那个 kprobe 被 #ifdef KSU_KPROBES_HOOK 包着）。\n'
+        ' *\n'
+        ' * 两者都已在本文件补齐，语义与 kprobes 模式严格对齐。\n'
+        ' * 之所以不用 kprobes 模式：它依赖按线程的 TIF_SYSCALL_TRACEPOINT 标志，\n'
+        ' * 而开机时的批量标记走 kretprobe("syscall_regfunc")，\n'
+        ' * syscall_regfunc 是 5.10 才有的符号，4.19 上注册必然失败，\n'
+        ' * zygote 就永远不会被标记 -> manager 启动时的 setresuid 不被捕获 -> 死锁。\n'
+        ' * sys_call_table 的钩子全局无条件生效，不依赖线程标记。\n'
+        ' */\n'
+    )
+    open(sth, 'w', encoding='utf-8').write(s)
+
+print('  [fix] ✅ syscall_table_hook.c: 补上 setresuid / reboot 两个钩子')
+print('  [fix] ✅ supercall.h: 补 ksu_handle_sys_reboot 声明')
+PYEOF
+  )
+else
+  info "找不到 $STH，跳过"
+fi
+
 echo "  [fix] 4.19 兼容性修补完成"
