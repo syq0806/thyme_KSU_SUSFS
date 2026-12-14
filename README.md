@@ -332,6 +332,107 @@ setup.sh 会做三件事：
 用户态模块：`NoMount-v2.3.1-release-785.zip`（0.56 MB），CI 会作为产物一起下载。
 装法：内核刷好、KSUN 管理器装好后，把这个 zip 丢给 KSU 管理器安装。
 
+### 为什么 4.19 不需要（也不能）加载 .ko
+
+NoMount 的用户态模块里带了 `lkm/nomount-android{12..17}-{5.10..6.18}.ko` 一堆预编译模块，
+**但没有任何一个匹配 4.19**。这不但不是问题，反而是**必须如此**：
+
+模块脚本 `common.sh` 的探测逻辑是「先问内核，再决定要不要加载 .ko」：
+
+```sh
+ensure_lkm_loaded() {
+    ...
+    if "$LOADER" version >/dev/null 2>&1; then
+        _lock_release; return 0        # 内核已内建 -> 直接用，什么都不加载
+    fi
+    klog "Loading LKM..."
+    if ! load_ko "$MODDIR/lkm/nomount.ko"; then    # 内核没内建 -> 才去加载 .ko
+        disable_module "❌ Kernel not patched or module failed to load"
+```
+
+而 `nm version` 的成功与否，**完全取决于内核有没有注册 `nomount` 这个 key type**：
+
+```c
+// userspace/src/nm.h
+static noinline int nm_send_payload(struct nm_payload *payload) {
+    payload->status = INT_MIN;
+    unsigned long ptr = (unsigned long)payload;
+    long ret = syscall(SYS_add_key, "nomount", "trigger", &ptr, sizeof(ptr), -1);
+    return payload->status == INT_MIN ? (ret < 0 ? -errno : -EIO) : payload->status;
+}
+```
+
+内核没内建 NoMount → `add_key` 返回 `-ENOKEY` → `status` 仍是 `INT_MIN` → 返回负 errno
+→ `nm version` 失败 → 脚本转去加载 `.ko` → 4.19 无匹配 `.ko` → 模块自禁。
+
+反过来说，只要内核内建了（我们 `CONFIG_NOMOUNT=y`），`nm version` 一定成功，
+`.ko` 那条路径根本不会被走到。
+
+CI 里那行 `NoMount: Loaded successfully` 就是最强的证据 —— 它是在
+`register_key_type()` **成功之后**才打印的：
+
+```c
+static int __init nomount_init(void) {
+    int ret = register_key_type(&nm_key_type);
+    if (ret) nm_err("Failed to register key type (err: %d)\n", ret);
+    else      nm_info("Loaded successfully\n");
+}
+```
+
+所以 Image 里只要能搜到这行字符串，就等于「key type 已注册」，等于「设备上 `nm version` 可用」。
+
+### 内核侧用 master、用户态用 v2.3.1 发布版，为什么安全
+
+CI 的内核侧拉的是 nomount master（`0824fe86`，2026-12-02），
+而用户态模块是发布版 v2.3.1（`dcd77d03e9`，2026-11-19），中间差 18 个 commit。
+逐项核对过，**协议层没有任何变化**：
+
+| 检查项 | 结论 |
+|---|---|
+| `userspace/src/nm.c` | 两版**逐字节相同** |
+| `userspace/src/nm.h` | 只差 3 处 symlink-loop 处理（用户态自身 bug 修复），无协议改动 |
+| `struct nm_payload` 布局 | 不变（`magic/cmd/target_uid/status/arg1/data_size/buffer[4068]`，`sizeof == 4096`）|
+| `enum nm_cmd` 命令集 | 不变（13 个命令，含 `NM_CMD_GET_VERSION`）|
+| `key_type` 结构（name/preparse/instantiate）| 不变，`.name = "nomount"` |
+| `nm_key_preparse()` | 两版完全相同 |
+| `nm_process_payload()` | 语义完全相同（`NM_CMD_GET_LIST` 只是重构成 helper）|
+| `NM_MAGIC_SIG` | 不变（`0x4E4F4D4F554E54` = "NOMOUNT"）|
+
+而且 `ACTION_VERSION` **只把内核返回的版本串打印出来，没有任何版本比对**：
+
+```c
+case ACTION_VERSION: {
+    payload->cmd = NM_CMD_GET_VERSION;
+    if (nm_send_payload(payload) == 0) {
+        payload->buffer[payload->data_size++] = '\n';
+        print_strn(payload->buffer, payload->data_size);
+        exit_code = 0;
+    }
+```
+
+所以内核报 `v2.3.1 (803)`、用户态是 v2.3.1，都无所谓。
+
+### 4.19 的 statx backport 适配（master 已处理）
+
+nomount master 的 `d0b73f0e` 提交处理了「pre-4.11 但 backport 了 statx 的内核」：
+
+```c
+// kernel/src/Makefile
+ifeq ($(shell grep -qE 'vfs_getattr_nosec([^;]*,){3}' $(srctree)/include/linux/fs.h 2>/dev/null && echo 1 || echo 0),1)
+ccflags-y += -DNM_HAS_GETATTR_REQUEST_MASK
+endif
+```
+
+LineageOS 的 4.19 树正好属于这一类 —— `include/linux/fs.h:3275`：
+
+```c
+extern int vfs_getattr_nosec(const struct path *, struct kstat *, u32, unsigned int);
+```
+
+所以 `NM_HAS_GETATTR_REQUEST_MASK` 会被定义，nomount 走 4 参的 `nm_getattr` /
+`vfs_getattr_nosec()`，与内核原型一致。**这一点是 master 独有的**
+（v2.3.1 只按 `LINUX_VERSION_CODE` 判断），所以内核侧留在 master 是对的。
+
 ### 管理器 APK 从哪来
 
 **KernelSU-Next 的 legacy 分支只有 `kernel/` 与 `uapi/`，没有 manager 源码、也没有 CI。**
@@ -380,11 +481,11 @@ dispatcher/functable hook，不再暴露那套源码内调用点 API。
 ## 七、用法
 
 1. GitHub Actions → `Build thyme kernel (KernelSU-Next + NoMount)` → **Run workflow**
-2. 产物：
+2. 产物（在 **Release** 页下载，四个都在）：
    * `AK3_thyme_KSUN_NoMount.zip` —— AnyKernel3 直刷包（recovery 刷，只动 boot）
    * `Image` —— 裸内核
-   * `manager/manager.apk` —— KernelSU-Next 管理器
-   * `nomount/NoMount-v2.3.1-release-785.zip` —— NoMount 用户态 metamodule
+   * `manager.apk` —— KernelSU-Next 管理器
+   * `NoMount-v2.3.1-release-785.zip` —— NoMount 用户态 metamodule
 3. 刷入（二选一，见下）
 
 ### 路径 A：`fastboot flash boot`（推荐，不依赖 TWRP）
@@ -462,9 +563,25 @@ adb shell su -c id                                # 装好 manager 并授权后�
 > 匿名 inode，把 fd 通过一个魔法 syscall 交给用户态，**没有 `/dev/ksu` 这样的设备节点**。
 > 所以别去 `ls /dev/ksu`，那是找不到的。
 
-把 `manager/manager.apk` 装到手机上，打开后如果显示「内核版本」为 **33327**，
+把 `manager.apk` 装到手机上，打开后如果显示「内核版本」为 **33327**，
 说明 manager 与内核握手成功（这正是 legacy 版本公式要对齐到 33355 附近的原因）。
-随后在 manager 里安装 `nomount/NoMount-v2.3.1-release-785.zip` 即可启用 NoMount。
+随后在 manager 里安装 `NoMount-v2.3.1-release-785.zip` 即可启用 NoMount。
+
+> manager 装不上/提示未授权，八成是签名证书对不上。
+> 内核只认 `KSU_NEXT_MANAGER_HASH` 指定的那张证书。本工程用的官方 v3.4.2 release APK
+> 证书是 size=998、sha256=`79e59011…821bf7`，与内核期望逐字一致；
+> 本地可随时用 `scripts/apk_cert_hash.py manager.apk --kbuild <kernel/Kbuild>` 复核。
+
+NoMount 装好后可以这样确认它是**内建**模式而不是在硬加载 .ko：
+
+```bash
+adb shell dmesg | grep -i nomount      # 应有 "NoMount: Loaded successfully"
+adb shell su -c /data/adb/modules/nomount/bin/nm version
+                                        # 应打印内核侧的版本串，且不报错
+```
+
+`nm version` 成功即证明内核的 `nomount` key type 已注册，
+用户态不需要（也无法）加载任何 `.ko`。
 
 ---
 
@@ -488,6 +605,9 @@ scripts/local-iter.sh                增量编译快速迭代
 scripts/trigger-ci.sh                用本机 PAT 触发 / 查询 GitHub Actions
 scripts/watch-ci.sh                  轮询 CI 各步骤状态
 scripts/cancel-ci.sh                 取消指定的 CI run
+scripts/apk_cert_hash.py             按内核 apk_sign.c 的算法算 APK 签名证书 (size, sha256)
+scripts/apk_cert_probe.py            诊断工具：穷举证书位置读法，用来校准 apk_cert_hash.py
+scripts/get-ksun-manager.sh          从 nightly.link 下载 uapi=6 的 KSUN manager
 configs/ksun-nomount.config          KSUN / NoMount 配置片段（CI 实际使用）
 configs/thyme-los24.config           设备实测内核配置（存档，用于核对配置漂移）
 docs/SUSFS-KSUN-适配.md               SUSFS × KernelSU-Next 的适配可行性分析
@@ -504,3 +624,5 @@ docs/SUSFS-KSUN-适配.md               SUSFS × KernelSU-Next 的适配可行�
 | 编译器 | `CONFIG_CC_VERSION_TEXT` 含 `r596125` |
 | 产物 | `out/include/config/kernel.release` == 期望值 |
 | 编入校验 | Image 里必须能找到 `KernelSU: welcome to KernelSU version <n>` 与 `NoMount: Loaded successfully` |
+| manager 签名 | `manager.apk` 的证书 (size, sha256) 必须等于内核 `kernel/Kbuild` 里的 `KSU_NEXT_MANAGER_SIZE` / `KSU_NEXT_MANAGER_HASH`（期望值直接从源码读，上游改常量也会被挡住）|
+| Release 资产 | `AK3_thyme_KSUN_NoMount.zip` + `Image` + `manager.apk` + `NoMount-*-release-*.zip` 四个都要在 Release 里 |
