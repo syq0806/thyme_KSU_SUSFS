@@ -736,4 +736,45 @@ else
   info "找不到 ksud_integration.c，跳过第 7 步"
 fi
 
-echo "  [fix] 7. 全部 4.19 兼容性修补完成"
+# ---------- 8) 降级 handle_setresuid 的 per-call 日志（会刷爆环形缓冲区） ----------
+#
+# 上游 hook/setuid_hook.c 的 ksu_handle_setresuid() 第一行就是
+#     pr_info("handle_setresuid from %d to %d\n", old_uid, new_uid);
+# 而 setresuid 在 Android 上极其频繁（每个 app / 每个 service 启动都会调），
+# 于是内核环形缓冲区被这种无价值日志持续冲刷。
+#
+# 实测后果：开机 1 分钟后 dmesg 里已经查不到开机那几个关键行
+# （KernelSU: welcome / sth: 6/6 syscalls hooked / sth: init second_stage executed /
+#  sth: exec zygote / NoMount: Loaded successfully），验证完全没法做。
+#
+# 这几行是排障用的，不是运行必需，降级为 pr_debug（默认不输出，
+# 需要时可用 dyndbg 打开）。
+if [ -f "$KSU/hook/setuid_hook.c" ]; then
+  ( cd "$KTREE" && python3 - <<'PYEOF'
+p = 'KernelSU-Next/kernel/hook/setuid_hook.c'
+s = open(p, encoding='utf-8').read()
+
+MARK = 'NOTE(thyme-4.19): handle_setresuid 每次调用都打印'
+if MARK in s:
+    print("  [fix] setuid_hook.c: handle_setresuid 日志已降级，跳过")
+else:
+    OLD = '    pr_info("handle_setresuid from %d to %d\\n", old_uid, new_uid);\n'
+    NEW = ('    /*\n'
+           '     * NOTE(thyme-4.19): handle_setresuid 每次调用都打印会刷爆环形缓冲区，\n'
+           '     * 开机一分钟后就连 KernelSU: welcome / sth: 6/6 这些关键行都查不到了。\n'
+           '     * 这些只是排障日志，降级为 pr_debug（默认不输出，需要时用 dyndbg 打开）。\n'
+           '     */\n'
+           '    pr_debug("handle_setresuid from %d to %d\\n", old_uid, new_uid);\n')
+    if OLD not in s:
+        print("  [fix] ❌ setuid_hook.c: 找不到 handle_setresuid 日志锚点")
+        raise SystemExit(1)
+    s = s.replace(OLD, NEW, 1)
+    open(p, 'w', encoding='utf-8').write(s)
+    print("  [fix] ✅ setuid_hook.c: handle_setresuid 日志降级为 pr_debug")
+PYEOF
+  )
+else
+  info "找不到 setuid_hook.c，跳过第 8 步"
+fi
+
+echo "  [fix] 8. 全部 4.19 兼容性修补完成"

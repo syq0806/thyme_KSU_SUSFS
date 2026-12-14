@@ -17,12 +17,23 @@ info() { echo "  ·  $1"; }
 # Android 16/17 上 shell 域被 SELinux 挡住了 klogctl（dmesg 报 Permission denied），
 # 但 kernel log 缓冲区对 shell 域是开放的（logcat 有 READ_LOGS）。
 # 所以优先 dmesg，失败则回退到 logcat -b kernel —— 这样不解锁 adb root 也能验证。
+#
+# 只做一次快照，落到设备本地文件：
+#   KernelSU 每次 setresuid 都会打一条 "handle_setresuid from 0 to X"，
+#   环形缓冲区因此很大；如果每个检查都重新 dump 一遍再经 adb 传回主机，
+#   会非常慢。快照之后所有 grep 都在设备侧完成，只回传匹配到的少量行。
+KLOG_TMP="${TMPDIR:-/data/local/tmp}/ksu-klog.txt"
+rm -f "$KLOG_TMP" 2>/dev/null
+
 klog() {
-  if dmesg >/dev/null 2>&1; then
-    klog
-  else
-    logcat -b kernel -d 2>/dev/null
+  if [ ! -s "$KLOG_TMP" ]; then
+    if dmesg >/dev/null 2>&1; then
+      dmesg > "$KLOG_TMP" 2>/dev/null
+    else
+      logcat -b kernel -d > "$KLOG_TMP" 2>/dev/null
+    fi
   fi
+  cat "$KLOG_TMP" 2>/dev/null
 }
 
 echo "=============================================="
@@ -83,7 +94,7 @@ echo
 echo "[5] 内核日志与 root 状态检查"
 if [ "$(id -u)" = "0" ] || [ -n "$(klog 2>/dev/null | head -1)" ]; then
   echo "  · 内核日志摘录："
-  klog | grep -iE "KernelSU: welcome|NoMount: Loaded|Crowning manager|sth:|install fd|handle_setresuid|packages.list detected" | sed 's/^/    /'
+  klog | grep -iE "KernelSU: welcome|NoMount: Loaded|Crowning manager|sth:|install fd|packages.list detected" | tail -40 | sed 's/^/    /'
 
   echo
   echo "  -- KernelSU 内核侧 --"
