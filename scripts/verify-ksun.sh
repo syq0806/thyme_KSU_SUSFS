@@ -86,6 +86,19 @@ else
 fi
 if [ -d /data/adb/modules/nomount ]; then
   ok "NoMount 用户态模块已安装"
+  # 注意：ksud 在运行时装模块会先解压到 /data/adb/modules_update/<id>，
+  # 要到下一次 post-fs-data 才合并进 /data/adb/modules/<id>。
+  # 所以刚装完（没重启）时这里会显示还没装完，重启一次即可。
+  if [ -x /data/adb/modules/nomount/bin/nm ]; then
+    NMV=$(/data/adb/modules/nomount/bin/nm version 2>&1 | head -1)
+    if [ -n "$NMV" ]; then
+      ok "nm CLI 可用（nm version = $NMV）—— 内核 NoMount 接口在响应"
+    else
+      bad "nm version 无输出 —— 内核 NoMount 接口没响应"
+    fi
+  else
+    info "bin/nm 还没合并（装完模块后需要重启一次）"
+  fi
 else
   info "NoMount 用户态模块还没装（在 manager 里装 NoMount-*-release-*.zip）"
 fi
