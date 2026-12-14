@@ -1,0 +1,25 @@
+=== boot ===
+Parsing boot image: [/mnt/f/小米10s刷lineageos/02-LineageOS24/los-boot-img/boot.img]
+HEADER_VER      [3]
+KERNEL_SZ       [53467160]
+RAMDISK_SZ      [1517218]
+OS_VERSION      [17.0.0]
+OS_PATCH_LEVEL  [2026-11]
+PAGESIZE        [4096]
+CMDLINE         []
+KERNEL_FMT      [raw]
+RAMDISK_FMT     [gzip]
+VBMETA
+=== vendor_boot ===
+Parsing boot image: [/mnt/f/小米10s刷lineageos/02-LineageOS24/los-boot-img/vendor_boot.img]
+VENDOR_BOOT_HDR
+HEADER_VER      [3]
+RAMDISK_SZ      [19353655]
+DTB_SZ          [1424944]
+PAGESIZE        [4096]
+NAME            []
+CMDLINE         [androidboot.hardware=qcom androidboot.console=ttyMSM0 androidboot.memcg=1 lpm_levels.sleep_disabled=1 msm_rtb.filter=0x237 service_locator.enable=1 androidboot.usbcontroller=a600000.dwc3 swiotlb=2048 loop.max_part=7 cgroup.memory=nokmem,nosocket reboot=panic_warm androidboot.fstab_suffix=qcom androidboot.init_fatal_reboot_target=recovery]
+RAMDISK_FMT     [gzip]
+VBMETA
+=== dtbo ===
+Parsing boot image: [/mnt/f/小米10s刷lineageos/02-LineageOS24/los-boot-img/dtbo.img]

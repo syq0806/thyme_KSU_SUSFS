@@ -1,0 +1,20 @@
+
+00000000000014a0 <Java_com_rifsxd_ksunext_Natives_getKernelUAPIVersion>:
+    14a0: 50                           	pushq	%rax
+    14a1: e8 c8 12 00 00               	callq	0x276e <Java_com_rifsxd_ksunext_Natives_getUserName+0x31>
+    14a6: 48 89 d0                     	movq	%rdx, %rax
+    14a9: 48 c1 e8 20                  	shrq	$0x20, %rax
+    14ad: 59                           	popq	%rcx
+    14ae: c3                           	retq
+
+00000000000014af <Java_com_rifsxd_ksunext_Natives_getManagerUAPIVersion>:
+    14af: 6a 05                        	pushq	$0x5
+    14b1: 58                           	popq	%rax
+    14b2: c3                           	retq
+
+00000000000014b3 <Java_com_rifsxd_ksunext_Natives_getSuperuserCount>:
+    14b3: 55                           	pushq	%rbp
+    14b4: 53                           	pushq	%rbx
+    14b5: 50                           	pushq	%rax
+    14b6: 83 64 24 04 00               	andl	$0x0, 0x4(%rsp)
+    14bb: 8b 3d 0f 99 00 00            	movl	0x990f(%rip), %edi      # 0xadd0

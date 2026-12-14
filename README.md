@@ -446,10 +446,65 @@ extern int vfs_getattr_nosec(const struct path *, struct kstat *, u32, unsigned 
 | v3.4.2 官方 manager | **33355** |
 
 legacy 分支的版本公式 `30000 + count + 289` 就是为了让 legacy 内核报出的版本号
-**贴近**当前正式 manager 的版本号，从而通过 manager 的「内核版本过旧，请更新」检查。
+**贴近**当前正式 manager 的版本号，从而通过 manager 的「内核版本过旧，请更新」检查
+（manager 的 `MINIMAL_SUPPORTED_KERNEL = 33188`，我们的 33327 通过）。
 
-UAPI 方面 legacy 是 v6、dev 是 v7，manager 会按内核上报的 `uapi_version` 自动降级，
-v6/v7 差异不影响 root、模块安装、metamodule 功能。
+### uapi 版本必须严格相等（**另一个隐蔽的坑**）
+
+manager 除了内核版本号，还有第二个版本号 —— uapi：
+
+```kotlin
+// manager/app/src/main/java/com/rifsxd/ksunext/Natives.kt
+val isFullFeatured: Boolean
+    get() = isManager && kernelUAPIVersion == managerUAPIVersion && com.rifsxd.ksunext.ui.util.rootAvailable()
+```
+
+**是严格相等，不是「向下兼容」。** 各处的 uapi 实际是：
+
+| 来源 | `KERNEL_SU_UAPI_VERSION` |
+|---|---|
+| **legacy 分支（本工程的内核）** | **6** |
+| dev @ v3.4.2 tag（官方 release 的 manager） | **5** |
+| dev @ HEAD（当前） | 7 |
+
+也就是说，**官方 v3.4.2 release 的 manager 与本工程的内核对不上**，
+`isFullFeatured()` 会是 false，manager 底部导航里「需要 root 的入口」会被隐藏
+（Metamodule / Module 页面本身仍能进，但体验是降级的）。
+
+两边的常量都能从源码/二进制里直接读出来核对：
+
+```c
+// legacy 分支 uapi/supercall.h
+#define KERNEL_SU_UAPI_VERSION 6
+// dev 分支 uapi/supercall.h
+static const __u32 KERNEL_SU_UAPI_VERSION = 5;
+```
+
+manager 那边则在 `lib/<abi>/libkernelsu.so` 里，是个返回常量的 JNI 函数：
+
+```
+$ llvm-objdump -d libkernelsu.so | grep -A2 getManagerUAPIVersion
+00000000000014af <Java_com_rifsxd_ksunext_Natives_getManagerUAPIVersion>:
+    14af: 6a 05          pushq $0x5     ← 官方 v3.4.2 是 5
+    14b1: 58            popq  %rax
+    14b2: c3            retq
+```
+
+**解决办法**：用 uapi=6 的 manager 构建 —— 即 KSUN 官方 CI 在 commit `b810f4c6e78b`
+（2026-12-06，那一刻 dev 的 uapi 还是 6）上编出来的
+`KernelSU_Next_v3.4.2-405-gb810f4c6_33760-release.apk`。
+它的签名证书与内核期望也完全一致（size=998 / `79e59011…821bf7`）。
+
+这个 APK 已经托管在本仓库的 `ksun-manager-uapi6` Release 里（Release 不过期，
+CI 用自己的 `github.token` 就能取），CI 优先从那里下载。
+
+流水线里两道硬校验：
+
+* `scripts/apk_cert_hash.py` —— 证书 (size, sha256) 必须等于内核 `kernel/Kbuild`
+  里的 `KSU_NEXT_MANAGER_SIZE` / `KSU_NEXT_MANAGER_HASH`（期望值直接从源码读）；
+* `scripts/check_manager_uapi.py` —— 解析 APK 里的 `libkernelsu.so`，
+  解出 `getManagerUAPIVersion` 的立即数，必须等于内核 `uapi/supercall.h` 里的
+  `KERNEL_SU_UAPI_VERSION`。
 
 ---
 
@@ -607,6 +662,8 @@ scripts/watch-ci.sh                  轮询 CI 各步骤状态
 scripts/cancel-ci.sh                 取消指定的 CI run
 scripts/apk_cert_hash.py             按内核 apk_sign.c 的算法算 APK 签名证书 (size, sha256)
 scripts/apk_cert_probe.py            诊断工具：穷举证书位置读法，用来校准 apk_cert_hash.py
+scripts/check_manager_uapi.py        校验 manager 的 uapi 版本与内核是否一致（解析 libkernelsu.so）
+scripts/pick_manager_asset.py        从 release 元信息里挑该用的 manager APK
 scripts/get-ksun-manager.sh          从 nightly.link 下载 uapi=6 的 KSUN manager
 configs/ksun-nomount.config          KSUN / NoMount 配置片段（CI 实际使用）
 configs/thyme-los24.config           设备实测内核配置（存档，用于核对配置漂移）
@@ -625,4 +682,5 @@ docs/SUSFS-KSUN-适配.md               SUSFS × KernelSU-Next 的适配可行�
 | 产物 | `out/include/config/kernel.release` == 期望值 |
 | 编入校验 | Image 里必须能找到 `KernelSU: welcome to KernelSU version <n>` 与 `NoMount: Loaded successfully` |
 | manager 签名 | `manager.apk` 的证书 (size, sha256) 必须等于内核 `kernel/Kbuild` 里的 `KSU_NEXT_MANAGER_SIZE` / `KSU_NEXT_MANAGER_HASH`（期望值直接从源码读，上游改常量也会被挡住）|
+| manager uapi | `manager.apk` 的 `managerUAPIVersion` 必须等于内核 `uapi/supercall.h` 里的 `KERNEL_SU_UAPI_VERSION`（legacy = 6），否则 manager 降级 |
 | Release 资产 | `AK3_thyme_KSUN_NoMount.zip` + `Image` + `manager.apk` + `NoMount-*-release-*.zip` 四个都要在 Release 里 |

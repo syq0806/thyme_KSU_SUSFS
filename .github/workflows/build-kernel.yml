@@ -217,57 +217,69 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          mkdir -p out/manager
           echo "KSUN kernel version = ${KSUN_VERSION:-?}（legacy = 30000 + commit_count + 289）"
 
           # KernelSU-Next 的 legacy 分支只有 kernel/ 与 uapi/，没有 manager 源码与 CI，
-          # 所以 manager 从 dev 分支的 Release 取。
-          # legacy 分支的版本号是刻意对齐过的：内核报 33327，而 v3.4.2 manager 是 33355，
-          # manager 的「内核版本过旧」检查能通过。
-          rel=$(gh api repos/KernelSU-Next/KernelSU-Next/releases/latest \
-                --jq '.tag_name' 2>/dev/null || echo "")
-          if [ -z "$rel" ]; then
-            echo "::warning::取不到 latest release，跳过 manager APK"
-            exit 0
+          # 所以 manager 要从别处取。
+          #
+          # 【关键】legacy 内核上报的 uapi 是 6，而 manager 自己的 uapi 必须也是 6，
+          # 否则 manager 的 isFullFeatured() 为 false（底部导航里需要 root 的入口会被隐藏）。
+          #   legacy 分支 uapi/supercall.h : #define KERNEL_SU_UAPI_VERSION 6
+          #   dev @ v3.4.2   uapi/supercall.h : static const __u32 KERNEL_SU_UAPI_VERSION = 5;
+          # 所以官方 v3.4.2 release 的 manager（uapi=5）与本内核不匹配，
+          # 优先从本仓库的 ksun-manager-uapi6 release 取（官方 CI 的 uapi=6 构建，签名也一致）。
+          rm -rf out/manager && mkdir -p out/manager
+          got=0
+          if gh release download ksun-manager-uapi6 -R "$GITHUB_REPOSITORY" \
+               -p '*-release.apk' -D out/manager 2>/dev/null; then
+            echo "✅ 从本仓库的 ksun-manager-uapi6 release 取到 uapi=6 的 manager"
+            got=1
+          else
+            echo "::warning::取不到 ksun-manager-uapi6，回退到官方 release（uapi 可能是 5，会降级）"
           fi
-          echo "KSUN release = $rel"
 
-          gh api "repos/KernelSU-Next/KernelSU-Next/releases/tags/$rel" \
-            > rel.json 2>/dev/null || { echo "::warning::release 元信息取不到，跳过 manager APK"; exit 0; }
+          if [ "$got" = "0" ]; then
+            # legacy 的版本号是刻意对齐过的：内核报 33327，而 v3.4.2 manager 是 33355，
+            # manager 的「内核版本过旧」检查能通过。
+            rel=$(gh api repos/KernelSU-Next/KernelSU-Next/releases/latest \
+                  --jq '.tag_name' 2>/dev/null || echo "")
+            if [ -z "$rel" ]; then
+              echo "::warning::取不到 latest release，跳过 manager APK"
+              exit 0
+            fi
+            echo "KSUN release = $rel"
 
-          # 优先取正式版（非 spoofed）manager APK
-          asset=$(python3 - <<'PY'
-          import json, re
-          d = json.load(open('rel.json', encoding='utf-8'))
-          assets = d.get('assets', [])
-          pat = re.compile(r'^KernelSU_Next_v[0-9][0-9.]*_[0-9]+-release\.apk$')
-          hits = [a for a in assets if pat.match(a['name'])]
-          if not hits:
-              hits = [a for a in assets if a['name'].endswith('-release.apk')]
-          hits.sort(key=lambda a: a['name'])
-          print(hits[-1]['browser_download_url'] if hits else '')
-          PY
-          )
-          if [ -z "$asset" ]; then
-            echo "::warning::release 里没有 manager APK，跳过"
-            exit 0
+            gh api "repos/KernelSU-Next/KernelSU-Next/releases/tags/$rel" \
+              > rel.json 2>/dev/null || { echo "::warning::release 元信息取不到，跳过 manager APK"; exit 0; }
+
+            # 优先取正式版（非 spoofed）manager APK
+            asset=$(python3 "$GITHUB_WORKSPACE/scripts/pick_manager_asset.py" rel.json)
+            if [ -z "$asset" ]; then
+              echo "::warning::release 里没有 manager APK，跳过"
+              exit 0
+            fi
+            echo "manager asset = $asset"
+
+            if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$asset" -o out/manager/manager.apk; then
+              echo "::warning::manager APK 下载失败，不影响内核产物"
+              exit 0
+            fi
           fi
-          echo "manager asset = $asset"
 
-          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$asset" -o out/manager/manager.apk; then
-            echo "::warning::manager APK 下载失败，不影响内核产物"
-            exit 0
-          fi
+          # 统一改名成 manager.apk，后续校验步骤只认这个名字
+          apk=$(ls -1 out/manager/*.apk 2>/dev/null | head -1 || true)
+          [ -n "$apk" ] || { echo "::warning::没拿到 manager APK"; exit 0; }
+          mv -f "$apk" out/manager/manager.apk
           ls -lh out/manager/
 
-      - name: "🔐 Verify manager APK signature"
+      - name: "🔐 Verify manager APK (signature + uapi)"
         run: |
           set -euo pipefail
           # 内核只认「特定签名证书」的 manager（KSU_NEXT_MANAGER_HASH/SIZE）。
           # 这一关过了，才说明装到手机上的 manager 能被这个内核驱动起来。
           # 期望值直接从集成进来的内核源码里读，上游改了常量也会被挡住。
           if [ ! -f out/manager/manager.apk ]; then
-            echo "::warning::manager APK 不存在，跳过签名校验"
+            echo "::warning::manager APK 不存在，跳过校验"
             exit 0
           fi
           kbuild="kernel/KernelSU-Next/kernel/Kbuild"
@@ -275,6 +287,13 @@ jobs:
           python3 "$GITHUB_WORKSPACE/scripts/apk_cert_hash.py" \
             out/manager/manager.apk --kbuild "$kbuild" \
             || { echo "::error::manager APK 的签名证书与内核期望不符，内核会拒绝这个 manager"; exit 1; }
+
+          # uapi 版本也必须一致，否则 manager 降级（isFullFeatured() == false）
+          uapi_h="kernel/KernelSU-Next/uapi/supercall.h"
+          [ -f "$uapi_h" ] || { echo "::error::找不到 $uapi_h"; exit 1; }
+          python3 "$GITHUB_WORKSPACE/scripts/check_manager_uapi.py" \
+            out/manager/manager.apk --uapi-header "$uapi_h" \
+            || { echo "::error::manager 的 uapi 版本与内核不一致，manager 会进入降级模式"; exit 1; }
 
       - name: "🧩 Fetch NoMount userspace metamodule"
         env:

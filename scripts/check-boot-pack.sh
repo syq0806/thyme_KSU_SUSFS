@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
-MB=/home/sunkist/kernel/thyme-ksu/tools/magiskboot
+# 校验打包出来的 boot.img：ramdisk 等价性 + 内核 version 串 + 头部信息
+# 用法: check-boot-pack.sh [打包后的 boot.img]
+set -uo pipefail
+MB="${MAGISKBOOT:-/home/sunkist/kernel/thyme-ksu/tools/magiskboot}"
 ORIG="/mnt/f/小米10s刷lineageos/02-LineageOS24/los-boot-img/boot.img"
-NEW=/home/sunkist/kernel/thyme-ksu/bootimg/boot_ksun.img
+NEW="${1:-/home/sunkist/kernel/thyme-ksu/bootimg/boot_ksun.img}"
 W=/tmp/ramcmp
+echo "原 boot.img : $ORIG"
+echo "新 boot.img : $NEW"
 rm -rf "$W" && mkdir -p "$W"/orig "$W"/new
 
 cd "$W/orig" && "$MB" unpack "$ORIG" >/dev/null 2>&1

@@ -1,0 +1,13 @@
+total 335420
+drwxr-xr-x  3 sunkist sunkist      4096 Dec 14 12:51 .
+drwxr-xr-x 17 sunkist sunkist      4096 Dec 14 13:07 ..
+drwxr-xr-x  2 sunkist sunkist      4096 Dec 14 11:05 bin
+-rw-r--r--  1 sunkist sunkist 342333917 Dec 14 11:03 clang.tar.gz
+-rwxr-xr-x  1 sunkist sunkist   1118040 Dec 31  1979 magiskboot
+--- magiskboot test ---
+Unrecognized argument: help
+
+MagiskBoot - Boot Image Modification Tool
+
+Usage: ./tools/magiskboot <action> [args...]
+exit=0

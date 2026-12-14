@@ -1,0 +1,12 @@
+KERNEL_FMT      [raw]
+RAMDISK_FMT     [gzip]
+VBMETA
+=== boot_ksun.img 内 kernel sha256 ===
+210a38dcade39219744c83631922b22302903afc09c8da2a4f69065de309caf9  kernel
+=== 候选 Image ===
+out: e81a4ea0bc666e3c0b09b07ca20b494dc01638cabcc08d004a00f496dbea9c25
+out-ci2: 11ca928297d7d0d303265cbdefb0e2feda4c4dd72169b8d3ccd5299662a437b7
+out-ci3: 04b48b60063e2eddf081c0ec542de65f6c9011b83506c83d23cd520ed1108603
+out-ci4: 210a38dcade39219744c83631922b22302903afc09c8da2a4f69065de309caf9
+=== CI Image ===
+3e47a637dcdf3f8f8767a495da2ad436f575bba38d9f4f313433127b794b381b

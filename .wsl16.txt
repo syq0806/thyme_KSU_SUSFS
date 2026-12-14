@@ -1,0 +1,30 @@
+CI 字符串数: 168535  本地: 168666
+仅 CI 有: 17899
+   +   Ldkm
+   +  !a;%q
+   +  "3TH8
+   +  #2zss$
+   +  $%THJ
+   +  '%T(X
+   +  '[?"nG
+   +  *%THQ
+   +  -#Th"
+   +  -5X{e
+   +  .1490
+   +  /3ThJ
+仅本地有: 18030
+   -  #L\cI
+   -  %/C+oK
+   -  %6d+n
+   -  &7|)2
+   -  (9Ki5
+   -  (kDMy
+   -  ){~ao]&
+   -  *#Thb
+   -  *D!64>
+   -  +-S!H`5
+   -  +e-b)
+   -  ,B|S 
+PATTERN b'KernelSU: welcome to KernelSU versi' -> CI: {'KernelSU: welcome to KernelSU version 33327'}  本地: {'KernelSU: welcome to KernelSU version 33327'}
+PATTERN b'NoMount: Loaded successfully' -> CI: {'NoMount: Loaded successfully'}  本地: {'NoMount: Loaded successfully'}
+PATTERN b'Linux version [0-9][^\\x00]{0,60}' -> CI: {'Linux version 4.19.325-cip136-st20-perf-g6b34d2476532 (runner@runnervmdxvd2'}  本地: {'Linux version 4.19.325-cip136-st20-perf-g6b34d2476532 (sunkist@ThinkPad-T14'}
