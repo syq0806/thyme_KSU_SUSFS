@@ -6,9 +6,13 @@ name: Build thyme kernel (KernelSU + SUSFS)
 #   1. 内核源码钉死 commit 6b34d2476532 —— 设备当前正在跑这个 commit。
 #   2. 版本串钉死为 4.19.325-cip136-st20-perf-g6b34d2476532（用 .scmversion），
 #      与设备当前 /proc/version 完全一致，否则 vendor 模块（rmnet 等）vermagic 失配 → 无服务。
-#   3. 配置基底直接用设备实测的 /proc/config.gz（LineageOS 编译时那份），
-#      保证与 LineageOS 的 vendor 模块 ABI 一致。
-#   4. 打开 CONFIG_KPROBES，让 KernelSU 走 kprobe 钩子路径 —— 完全不需要
+#   3. 配置基底复现 LineageOS 官方构建流程：
+#      vendor/kona-perf_defconfig + vendor/debugfs.config
+#      + vendor/xiaomi/sm8250-common.config + vendor/xiaomi/thyme.config
+#      （已逐行 diff 验证：结果与设备实测 /proc/config.gz 仅差编译器版本项）
+#   4. 编译器固定用官方同款 clang r596125 —— CONFIG_MODVERSIONS 的符号 CRC
+#      必须与 LineageOS 官方编译的 vendor 模块对得上，否则模块加载失败。
+#   5. 打开 CONFIG_KPROBES，让 KernelSU 走 kprobe 钩子路径 —— 完全不需要
 #      手工修改内核源码（fs/exec.c / kernel/cred.c / fs/namei.c 等）。
 #
 # 产物：Image、dtbo、AnyKernel3 直刷包。
@@ -30,9 +34,14 @@ on:
 env:
   KERNEL_REPO: https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git
   SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
-  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz
+  # 设备官方内核用的就是这个 clang（见 /proc/version）：
+  #   Android (15071444, +pgo, +bolt, +lto, +mlgo, based on r596125) clang version 22.0.2
+  # 必须用同一个编译器，否则 CONFIG_MODVERSIONS 的符号 CRC 会与 LineageOS 官方
+  # 编译的 vendor 模块（rmnet/gspca）对不上 -> 模块加载失败 -> 无 WiFi / 无数据。
+  CLANG_URL: https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android17-release/clang-r596125.tar.gz
   # 设备实测 /proc/version
   EXPECT_RELEASE: 4.19.325-cip136-st20-perf-g6b34d2476532
+  EXPECT_CC: r596125
 
 permissions:
   contents: write
@@ -68,12 +77,14 @@ jobs:
           git log -1 --format='%H %s'
           echo "KERNEL_SHA=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
 
-      - name: "🔧 Fetch clang r383902"
+      - name: "🔧 Fetch clang r596125 (官方同款)"
         run: |
           set -euo pipefail
           mkdir -p clang && curl -fsSL --retry 5 --retry-delay 5 "$CLANG_URL" | tar -xz -C clang
           echo "$PWD/clang/bin" >> "$GITHUB_PATH"
           clang/bin/clang --version | head -2
+          clang/bin/clang --version | grep -q "$EXPECT_CC" \
+            || { echo "::error::clang 版本不对，期望含 $EXPECT_CC"; exit 1; }
 
       - name: "🌿 Fetch SUSFS (kernel-4.19)"
         run: |
@@ -104,11 +115,20 @@ jobs:
           # 集成补丁造成的 dirty 状态不会追加 "-dirty"。
           echo "-g6b34d2476532" > .scmversion
 
-          # 配置基底 = 设备实测 /proc/config.gz（LineageOS 编译时那份），保证 vendor 模块 ABI 一致
-          cp "$GITHUB_WORKSPACE/configs/thyme-los24.config" out/.config
+          # 配置基底：完整复现 LineageOS 官方内核构建流程
+          #   vendor/kona-perf_defconfig
+          # + vendor/debugfs.config
+          # + vendor/xiaomi/sm8250-common.config
+          # + vendor/xiaomi/thyme.config
+          # 已本地逐行 diff 验证：结果与设备实测 /proc/config.gz 仅差编译器版本项
+          # 与我们主动添加的 KSU/SUSFS 项，其余完全一致。
+          make -s O=out vendor/kona-perf_defconfig
 
-          # 叠加 KSU/SUSFS 配置片段
+          # 叠加官方 config 片段 + KSU/SUSFS 片段
           ARCH=arm64 scripts/kconfig/merge_config.sh -m -O "$PWD/out" "$PWD/out/.config" \
+            arch/arm64/configs/vendor/debugfs.config \
+            arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
+            arch/arm64/configs/vendor/xiaomi/thyme.config \
             "$GITHUB_WORKSPACE/configs/ksu-susfs.config"
 
           # 打开 KPROBES：让 KernelSU 走 kprobe 钩子路径，无需改内核源码
@@ -129,6 +149,12 @@ jobs:
           rel=$(make -s O=out kernelrelease)
           echo "kernelrelease = $rel"
           [ "$rel" = "$EXPECT_RELEASE" ] || { echo "::error::版本串不符：期望 $EXPECT_RELEASE，实际 $rel"; exit 1; }
+
+          echo "--- 编译器一致性自检（modversions CRC 的前提）---"
+          cc=$(grep -m1 '^CONFIG_CC_VERSION_TEXT=' out/.config | cut -d'"' -f2)
+          echo "CC_VERSION_TEXT = $cc"
+          echo "$cc" | grep -q "$EXPECT_CC" \
+            || { echo "::error::CC_VERSION_TEXT 与设备不一致，vendor 模块 CRC 会失配"; exit 1; }
 
       - name: "🏗️ Build kernel"
         working-directory: kernel
