@@ -266,6 +266,23 @@ jobs:
           #   zygote exec        -> on_post_fs_data() -> ksu_observer_init()
           # 少了它，SELinux 规则从不应用、fsnotify 观察器从不注册，
           # 内核连 /data/system/packages.list 都读不到，manager 永远「未连接」。
+          #
+          # 3) read 钩子（rc 注入 / ksud 开机阶段）
+          #    上游 hooks[] 只有 execve / execveat / faccessat / newfstatat，
+          #    没有 read。而 KernelSU 启动 ksud 的机制是往 init 读到的 init.rc
+          #    末尾追加 "on post-fs-data / exec ... ksud post-fs-data"，靠的正是
+          #    hook read(2)。少了它 ksud 开机阶段从不执行 -> 所有模块脚本
+          #    （Zygisk Next / LSPosed / HMA）不跑、sepolicy.rule 不应用。
+          #    这个缺陷在 root / NoMount 上完全看不出来，只有装 Zygisk 才会暴露。
+          if ! grep -q 'NOTE(thyme-4.19): 补 read 钩子' KernelSU-Next/kernel/hook/syscall_table_hook.c; then
+            echo "::error::syscall_table_hook.c 缺 read 钩子 - init.rc 注入不会发生，ksud 开机阶段不执行"
+            exit 1
+          fi
+          if ! grep -q '{ __NR_read, ksu_sth_read }' KernelSU-Next/kernel/hook/syscall_table_hook.c; then
+            echo "::error::read 钩子没有挂进 hooks[] 表"
+            exit 1
+          fi
+          echo "  ✅ read 钩子已就位（init.rc 注入 -> ksud post-fs-data）"
 
       - name: "📱 Fetch KernelSU-Next manager APK"
         env:

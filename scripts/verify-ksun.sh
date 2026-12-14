@@ -120,12 +120,16 @@ if [ "$(id -u)" = "0" ] || [ -n "$(klog 2>/dev/null | head -1)" ]; then
   echo
   echo "  -- syscall-table 钩子完整性（本工程的关键修复点）--"
   # 上游 legacy 分支的 syscall-table 模式原本只接管 4 个系统调用，
-  # 漏掉了 manager 必需的 setresuid 与 reboot。补齐后应为 6/6。
-  if klog | grep -q "sth: 6/6 syscalls hooked"; then
-    ok "syscall-table 钩子 6/6（含 setresuid + reboot）"
+  # 漏掉了 manager 必需的 setresuid 与 reboot（-> 6/6），
+  # 后来又发现还漏了 read（-> 7/7）：没有 read 钩子 init.rc 注入不会发生，
+  # ksud 的开机阶段从不执行，所有模块脚本（Zygisk / LSPosed）都不跑。
+  if klog | grep -q "sth: 7/7 syscalls hooked"; then
+    ok "syscall-table 钩子 7/7（含 setresuid + reboot + read）"
+  elif klog | grep -q "sth: 6/6 syscalls hooked"; then
+    bad "只有 6/6 —— read 钩子缺失，ksud 开机阶段不会执行，Zygisk/模块全部不可用"
   elif klog | grep -q "sth: [0-9]*/[0-9]* syscalls hooked"; then
     klog | grep -o "sth: [0-9]*/[0-9]* syscalls hooked" | head -1 | sed 's/^/    /'
-    bad "钩子数量不足 6 —— setresuid/reboot 没接管，manager 一定连不上"
+    bad "钩子数量不足 7 —— 缺 setresuid/reboot/read 中至少一个"
   else
     bad "dmesg 里没有 'sth: N/M syscalls hooked' —— syscall-table 钩子根本没生效"
   fi
@@ -187,6 +191,38 @@ if [ "$(id -u)" = "0" ] || [ -n "$(klog 2>/dev/null | head -1)" ]; then
       ok "nm version 成功 —— 内核已内建 NoMount，不需要加载任何 .ko"
     else
       bad "nm version 失败 —— 内核没有内建 NoMount"
+    fi
+  fi
+  echo
+  echo "  -- ksud 开机阶段 / 模块脚本（第九个修复点：read 钩子）--"
+  # 没有 read 钩子时 init.rc 注入不发生 -> ksud post-fs-data 从不执行 ->
+  # 所有模块脚本不跑、sepolicy.rule 不应用。下面这两项就是它的直接判据。
+  if [ -d /data/adb/ksu/log ]; then
+    now=$(date +%s)
+    newest=0
+    for f in /data/adb/ksu/log/dmesg.log /data/adb/ksu/log/logcat.log; do
+      [ -f "$f" ] || continue
+      t=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+      [ "$t" -gt "$newest" ] && newest=$t
+    done
+    up=$(cut -d. -f1 /proc/uptime)
+    if [ "$newest" -gt 0 ] && [ $((now - newest)) -lt $((up + 120)) ]; then
+      ok "ksud post-fs-data 本次开机执行过（/data/adb/ksu/log 是新的）"
+    else
+      bad "ksud post-fs-data 本次开机没有执行 —— 模块脚本全部不会跑（缺 read 钩子）"
+    fi
+  else
+    info "没有 /data/adb/ksu/log，跳过 ksud 阶段检查"
+  fi
+  if [ -x /data/adb/modules/zygisksu/bin/zygiskd ]; then
+    znstatus=$( cd /data/adb/modules/zygisksu && ./bin/zygiskd status 2>&1 )
+    if echo "$znstatus" | grep -q "Could not connect"; then
+      bad "Zygisk Next 的 zygiskd 没在运行（'Could not connect to service'）—— 模块脚本没执行"
+    elif echo "$znstatus" | grep -q "abi:"; then
+      ok "Zygisk Next 守护进程在运行（Zygisk 已注入 zygote）"
+    else
+      bad "Zygisk Next 状态未知"
+      echo "$znstatus" | head -6 | sed 's/^/    /'
     fi
   fi
 else

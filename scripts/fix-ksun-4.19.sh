@@ -777,4 +777,95 @@ else
   info "找不到 setuid_hook.c，跳过第 8 步"
 fi
 
-echo "  [fix] 8. 全部 4.19 兼容性修补完成"
+echo "  [fix] 8. handle_setresuid 日志降级完成"
+
+# ---------- 9. syscall-table hook 漏了 read：init.rc 注入从不发生 ----------
+# KernelSU 启动 ksud 开机阶段的机制是「rc 注入」：
+#   ksud_integration.c 里的 KERNEL_SU_RC 片段包含
+#       on post-fs-data
+#           start logd
+#           exec u:r:su:s0 root -- /data/adb/ksud post-fs-data
+#   它靠 hook init 读 init.rc 的那一次 read(2)，把这段内容追加到 rc 末尾，
+#   由 init 自己把 ksud 拉起来。
+#
+# 上游有两条实现路径：
+#   * kprobe 构建：sys_read 的 kprobe -> ksu_handle_sys_read()
+#   * 手工 hook 构建：fs/read_write.c 里直接调 ksu_handle_vfs_read()
+# 而 CONFIG_KSU_SYSCALL_TABLE_HOOK 只替换 sys_call_table 里的表项，
+# 上游 hooks[] 里只有 execve / execveat / faccessat / newfstatat 四个，
+# **read 不在其中** —— 两条路径都没走到，rc 注入从来没发生过。
+#
+# 实测后果（真机，2026-12-14）：
+#   init 永远看不到那条 exec -> ksud post-fs-data 从不执行
+#   -> 所有模块脚本（Zygisk Next / LSPosed / HMA）不跑、sepolicy.rule 不应用
+#   -> Zygisk Next 装了也是 "Could not connect to service!"
+#   反过来，内核侧（6/6 hooks、Crowning manager）和 manager 侧都正常，
+#   所以 root / NoMount 一切正常，这个缺陷极难被发现。
+#
+# 修法：把 read 也挂进 sys_call_table，转调上游现成的 ksu_handle_sys_read()。
+# is_init_rc() 第一行就是 strcmp(current->comm, "init")，非 init 进程
+# 只多一次字符串比较，全局开销可忽略。
+if [ -f "$KSU/hook/syscall_table_hook.c" ]; then
+  ( cd "$KTREE" && python3 - <<'PYEOF'
+p = 'KernelSU-Next/kernel/hook/syscall_table_hook.c'
+s = open(p, encoding='utf-8').read()
+
+MARK = 'NOTE(thyme-4.19): 补 read 钩子'
+if MARK in s:
+    print("  [fix] syscall_table_hook.c: read 钩子已存在，跳过")
+else:
+    # --- 9.1 声明 ksu_handle_sys_read ---
+    DECL_OLD = 'typedef long (*ksu_syscall_fn_t)(const struct pt_regs *regs);\n'
+    DECL_NEW = (DECL_OLD +
+                '\n'
+                '/*\n'
+                ' * NOTE(thyme-4.19): 补 read 钩子。\n'
+                ' *\n'
+                ' * KernelSU 靠 hook init 读 init.rc 的那一次 read(2)，把\n'
+                ' * "on post-fs-data / exec ... ksud post-fs-data" 追加进 rc，\n'
+                ' * 从而启动 ksud 的开机阶段。kprobe 构建用 sys_read kprobe，\n'
+                ' * 手工 hook 构建用 fs/read_write.c；sys_call_table 构建两条都不走，\n'
+                ' * 结果 ksud 从不执行、所有模块脚本都不跑。\n'
+                ' */\n'
+                'extern void ksu_handle_sys_read(unsigned int fd);\n')
+    if DECL_OLD not in s:
+        print("  [fix] ❌ syscall_table_hook.c: 找不到 ksu_syscall_fn_t 锚点")
+        raise SystemExit(1)
+    s = s.replace(DECL_OLD, DECL_NEW, 1)
+
+    # --- 9.2 加 read 的 wrapper ---
+    WRAP_ANCHOR = 'void __init ksu_syscall_table_hook_init(void)\n'
+    WRAP_NEW = ('#ifdef __NR_read\n'
+                '/* NOTE(thyme-4.19): 补 read 钩子，见文件头说明 */\n'
+                'static long ksu_sth_read(const struct pt_regs *regs)\n'
+                '{\n'
+                '\tksu_handle_sys_read((unsigned int)PT_REGS_PARM1(regs));\n'
+                '\treturn ksu_sth_call_orig(__NR_read, regs);\n'
+                '}\n'
+                '#endif\n'
+                '\n' + WRAP_ANCHOR)
+    if WRAP_ANCHOR not in s:
+        print("  [fix] ❌ syscall_table_hook.c: 找不到 ksu_syscall_table_hook_init 锚点")
+        raise SystemExit(1)
+    s = s.replace(WRAP_ANCHOR, WRAP_NEW, 1)
+
+    # --- 9.3 挂进 hooks[] ---
+    HOOK_ANCHOR = '\t} hooks[] = {\n'
+    HOOK_NEW = (HOOK_ANCHOR +
+                '#ifdef __NR_read\n'
+                '\t\t{ __NR_read, ksu_sth_read },\n'
+                '#endif\n')
+    if HOOK_ANCHOR not in s:
+        print("  [fix] ❌ syscall_table_hook.c: 找不到 hooks[] 锚点")
+        raise SystemExit(1)
+    s = s.replace(HOOK_ANCHOR, HOOK_NEW, 1)
+
+    open(p, 'w', encoding='utf-8').write(s)
+    print("  [fix] ✅ syscall_table_hook.c: 补上 read 钩子（init.rc 注入 / ksud 开机阶段）")
+PYEOF
+  )
+else
+  info "找不到 syscall_table_hook.c，跳过第 9 步"
+fi
+
+echo "  [fix] 9. 全部 4.19 兼容性修补完成"
