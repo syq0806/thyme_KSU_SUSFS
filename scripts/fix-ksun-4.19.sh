@@ -348,7 +348,7 @@ else
   info "找不到 $STH，跳过"
 fi
 
-echo "  [fix] 4.19 兼容性修补完成（第 1~4 步）"
+echo "  [fix] 第 1~4 步完成（sethook 钩子已补齐）"
 
 # ---------- 5) 补上 syscall-table 模式缺失的 ksud 初始化探测 ----------
 #
@@ -577,4 +577,163 @@ else
   info "找不到 ksud_integration.c / syscall_table_hook.c，跳过第 5 步"
 fi
 
-echo "  [fix] 5. 全部 4.19 兼容性修补完成"
+# ---------- 6) 修复 patch_memory.c 在 4.19 上物理地址解析必然失败 ----------
+#
+# 现象（真机 kernel log，决定性证据）：
+#   KernelSU: sth: sys_call_table=0xffffff94eb0587a0
+#   KernelSU: sth: patch syscall 221: 0xffffff94ea002894 -> 0xffffff94ea002c64
+#   KernelSU: failed to find phy addr for patch dst addr 0xffffff94eb058e88
+#   KernelSU: sth: patch syscall 221 failed
+#   （281=execveat、48=faccessat ... 逐个同样的 failed）
+#   → hooks[] 里一个都没真正写进 sys_call_table
+#   → manager 拿不到 fd，界面永远「不支持 | 未集成」，su 命令不存在。
+#
+# 根因：phys_from_virt() 手工遍历 init_mm，靠
+#       pmd_leaf() / pud_leaf() / p4d_leaf()
+#   识别大页。这三个宏在 4.19 的 arm64 上**根本不存在**
+#   （4.19 用的是 pmd_sect() / pud_sect()），于是所有 leaf 分支被预处理器
+#   整体编译掉；而内核镜像（.text/.rodata —— sys_call_table 就在这里）在
+#   CONFIG_STRICT_KERNEL_RWX=y 下是用 2MB block 映射的，落到
+#       if (pmd_none(*pmd) || pmd_bad(*pmd)) goto fail;
+#   而 pmd_bad() 的定义是
+#       #define pmd_bad(pmd) (!(pmd_val(pmd) & PMD_TABLE_BIT))
+#   对 block 描述符（bits[1:0]=00）返回 true → 必然 goto fail。
+#   也就是说：只要内核镜像是 block 映射，这段代码在 4.19 上 100% 失败，
+#   与机型、与配置细节都无关。
+#
+# 修法：patch 目标恒为 sys_call_table[] 的槽位（内核镜像地址），而 arm64 的
+#   __virt_to_phys() 本身就已经用 kimage_voffset 处理镜像地址：
+#       #define __virt_to_phys_nodebug(x) ({          \
+#           phys_addr_t __x = (phys_addr_t)(x);       \
+#           __is_lm_address(__x) ? __lm_to_phys(__x) : \
+#                                  __kimg_to_phys(__x); })
+#   直接用它，不需要手写页表遍历。phys_from_virt() 保留给 x86_64 分支。
+if [ -f "$KSU/hook/patch_memory.c" ]; then
+  ( cd "$KTREE" && python3 - <<'PYEOF'
+p = 'KernelSU-Next/kernel/hook/patch_memory.c'
+s = open(p, encoding='utf-8').read()
+
+MARK = 'NOTE(thyme-4.19): phys_from_virt'
+if MARK in s:
+    print("  [fix] patch_memory.c: 物理地址解析已修复，跳过")
+else:
+    # 只改 aarch64 段，x86_64 段（phys_from_virt 可正常工作）保持原样
+    idx = s.find('#elif defined(__x86_64__)')
+    if idx < 0:
+        print("  [fix] ❌ patch_memory.c: 找不到 __x86_64__ 分界")
+        raise SystemExit(1)
+    head, tail = s[:idx], s[idx:]
+
+    # (a) 引入 asm/memory.h（__virt_to_phys 的定义处）
+    INC_OLD = '#include "asm-generic/fixmap.h"\n'
+    INC_NEW = ('#include "asm-generic/fixmap.h"\n'
+               '#include <asm/memory.h>   /* NOTE(thyme-4.19): __virt_to_phys */\n')
+    if INC_OLD not in head:
+        print("  [fix] ❌ patch_memory.c: 找不到 fixmap.h 锚点")
+        raise SystemExit(1)
+    head = head.replace(INC_OLD, INC_NEW, 1)
+
+    # (b) 插入镜像地址 → 物理地址的解析函数
+    HELPER = '''/*
+ * NOTE(thyme-4.19): phys_from_virt() 用 pmd_leaf()/pud_leaf()/p4d_leaf()
+ * 识别大页，而这三个宏在 4.19 上不存在，leaf 分支被整体编译掉；内核镜像
+ * （.rodata —— sys_call_table 就在其中）在 STRICT_KERNEL_RWX 下是 2MB block
+ * 映射，于是必然落进 pmd_bad()。pmd_bad() 定义为
+ * !(pmd_val(pmd) & PMD_TABLE_BIT)，对 block 描述符返回 true，于是
+ * "failed to find phy addr for patch dst addr" 必然发生。
+ * arm64 的 __virt_to_phys() 已用 kimage_voffset 正确处理镜像地址，直接用它。
+ */
+static unsigned long ksu_img_phys(unsigned long addr, int *err)
+{
+\tunsigned long phy;
+
+\t*err = 0;
+\tphy = (unsigned long)__virt_to_phys((phys_addr_t)addr);
+\tif (!phy) {
+\t\t*err = -ENOENT;
+\t\treturn 0;
+\t}
+\treturn phy;
+}
+
+'''
+    ANCHOR = 'static int ksu_patch_text_nosync(void *dst, void *src, size_t len, int flags)\n'
+    if ANCHOR not in head:
+        print("  [fix] ❌ patch_memory.c: 找不到 ksu_patch_text_nosync 锚点")
+        raise SystemExit(1)
+    head = head.replace(ANCHOR, HELPER + ANCHOR, 1)
+
+    # (c) 把 dst 的物理地址解析换成新函数
+    CALL_OLD = '    unsigned long phy = phys_from_virt(p, &phy_err);\n'
+    CALL_NEW = '    unsigned long phy = ksu_img_phys(p, &phy_err);\n'
+    if CALL_OLD not in head:
+        print("  [fix] ❌ patch_memory.c: 找不到 phys_from_virt 调用")
+        raise SystemExit(1)
+    head = head.replace(CALL_OLD, CALL_NEW, 1)
+
+    open(p, 'w', encoding='utf-8').write(head + tail)
+    print("  [fix] ✅ patch_memory.c: dst 物理地址改用 __virt_to_phys()（4.19 block 映射）")
+PYEOF
+  )
+else
+  info "找不到 patch_memory.c，跳过第 6 步"
+fi
+
+# ---------- 7) 修正 zygote 探测的路径匹配（app_process64 不被 strcmp 命中） ----------
+#
+# 真机日志（钩子已全部装上的那一版）：
+#   sth: 6/6 syscalls hooked
+#   sth: init second_stage executed        <- 生效
+#   （没有 "sth: exec zygote, /data prepared"）  <- 没触发
+#   （没有 "Crowning manager"）                 <- 因此 manager 永远识别不出来
+#
+# 原因：本工程补的探测函数用 strcmp 全等比较
+#       path == "/system/bin/app_process"
+#   但真机上 init 执行的是
+#       /system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server
+#   （init.zygote64.rc 里写死的，32 位补位是 app_process32）。
+#   上游的判定本来就是**前缀匹配**：
+#       !memcmp(filename->name, app_process, sizeof(app_process) - 1)
+#   所以这里改回前缀匹配。
+#
+# 这一条的影响是链式的：
+#   zygote 探测不触发
+#     -> on_post_fs_data() 不执行
+#     -> ksu_observer_init() 不注册 /data/system 的 fsnotify
+#     -> PMS 重写 /data/system/packages.list 时没有事件
+#     -> track_throne(false) 只有开机那一次（还早于 PMS 写盘）
+#     -> ksu_manager_appid 一直 -1 -> manager 永远「未连接」
+if [ -f "$KSU/runtime/ksud_integration.c" ]; then
+  ( cd "$KTREE" && python3 - <<'PYEOF'
+p = 'KernelSU-Next/kernel/runtime/ksud_integration.c'
+s = open(p, encoding='utf-8').read()
+
+MARK = 'app_process64'
+if MARK in s:
+    print("  [fix] ksud_integration.c: zygote 已用前缀匹配，跳过")
+else:
+    OLD = ('\tif (first_zygote && !strcmp(path, "/system/bin/app_process")) {\n')
+    NEW = ('\t/*\n'
+           '\t * NOTE(thyme-4.19): 真机上 init 执行的是 /system/bin/app_process64\n'
+           '\t * （init.zygote64.rc 写死；32 位补位是 app_process32），全等比较永远\n'
+           '\t * 命中不了。上游的判定本来就是前缀匹配：\n'
+           '\t *     !memcmp(filename->name, app_process, sizeof(app_process) - 1)\n'
+           '\t * 这里照做，否则 on_post_fs_data() 不会执行 -> fsnotify 不注册 ->\n'
+           '\t * manager 永远识别不出来。\n'
+           '\t */\n'
+           '\tif (first_zygote &&\n'
+           '\t    !strncmp(path, "/system/bin/app_process",\n'
+           '\t\t     sizeof("/system/bin/app_process") - 1)) {\n')
+    if OLD not in s:
+        print("  [fix] ❌ ksud_integration.c: 找不到 zygote strcmp 锚点")
+        raise SystemExit(1)
+    s = s.replace(OLD, NEW, 1)
+    open(p, 'w', encoding='utf-8').write(s)
+    print("  [fix] ✅ ksud_integration.c: zygote 探测改为 app_process 前缀匹配")
+PYEOF
+  )
+else
+  info "找不到 ksud_integration.c，跳过第 7 步"
+fi
+
+echo "  [fix] 7. 全部 4.19 兼容性修补完成"

@@ -238,6 +238,29 @@ jobs:
             echo "  ✅ $sym"
           done
           echo "  ✅ setresuid + reboot 两个钩子都在（运行时日志应为 sth: 6/6 syscalls hooked）"
+
+          echo "--- 源码级校验（无法用符号查的两处）---"
+          # ksu_img_phys() 会被内联，vmlinux 里查不到符号；zygote 探测是函数内的
+          # 比较逻辑，同样没有独立符号。这两处只能查源码。
+          #
+          # 1) patch_memory.c 的物理地址解析
+          #    上游 phys_from_virt() 用 pmd_leaf()/pud_leaf()/p4d_leaf() 判断大页，
+          #    这三个宏在 4.19 上不存在 -> leaf 分支被编译掉；内核镜像是 2MB block
+          #    映射 -> pmd_bad() 恒为真 -> 每个 ksu_patch_text 都返回 -ENOENT，
+          #    运行时刷 "failed to find phy addr for patch dst addr"，6 个钩子全装不上。
+          grep -q 'NOTE(thyme-4.19): phys_from_virt' KernelSU-Next/kernel/hook/patch_memory.c \
+            || { echo "::error::patch_memory.c 未打物理地址修复 —— 4.19 上所有 syscall patch 都会失败"; exit 1; }
+          echo "  ✅ patch_memory.c 已改用 __virt_to_phys()"
+          #
+          # 2) zygote 探测的路径匹配
+          #    真机 init 执行的是 /system/bin/app_process64（init.zygote64.rc 写死），
+          #    strcmp 全等永远命中不了 -> on_post_fs_data() 不执行 ->
+          #    fsnotify 不注册 -> manager 永远识别不出来。
+          if ! grep -q 'strncmp(path, "/system/bin/app_process"' KernelSU-Next/kernel/runtime/ksud_integration.c; then
+            echo "::error::ksud_integration.c 的 zygote 探测不是 app_process 前缀匹配 - app_process64 命中不了"
+            exit 1
+          fi
+          echo "  ✅ zygote 探测用 app_process 前缀匹配"
           # ksu_ksud_execve_probe 是 syscall-table 模式补上的 ksud 初始化探测：
           #   init second_stage -> apply_kernelsu_rules() + setup_ksu_cred()
           #   zygote exec        -> on_post_fs_data() -> ksu_observer_init()

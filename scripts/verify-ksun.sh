@@ -14,6 +14,17 @@ ok()   { echo "  ✅ $1"; PASS=$((PASS+1)); }
 bad()  { echo "  ❌ $1"; FAIL=$((FAIL+1)); }
 info() { echo "  ·  $1"; }
 
+# Android 16/17 上 shell 域被 SELinux 挡住了 klogctl（dmesg 报 Permission denied），
+# 但 kernel log 缓冲区对 shell 域是开放的（logcat 有 READ_LOGS）。
+# 所以优先 dmesg，失败则回退到 logcat -b kernel —— 这样不解锁 adb root 也能验证。
+klog() {
+  if dmesg >/dev/null 2>&1; then
+    klog
+  else
+    logcat -b kernel -d 2>/dev/null
+  fi
+}
+
 echo "=============================================="
 echo " 小米10S (thyme) KSUN + NoMount 验证"
 echo "=============================================="
@@ -62,14 +73,14 @@ else
 fi
 
 echo
-echo "[5] 需要 root 的检查"
-if [ "$(id -u)" = "0" ]; then
-  echo "  · dmesg 里的内核自报："
-  dmesg 2>/dev/null | grep -iE "KernelSU: welcome|NoMount: Loaded|Crowning manager|sth:|install fd|handle_setresuid|packages.list detected" | sed 's/^/    /'
+echo "[5] 内核日志与 root 状态检查"
+if [ "$(id -u)" = "0" ] || [ -n "$(klog 2>/dev/null | head -1)" ]; then
+  echo "  · 内核日志摘录："
+  klog | grep -iE "KernelSU: welcome|NoMount: Loaded|Crowning manager|sth:|install fd|handle_setresuid|packages.list detected" | sed 's/^/    /'
 
   echo
   echo "  -- KernelSU 内核侧 --"
-  if dmesg 2>/dev/null | grep -q "KernelSU: welcome to KernelSU version"; then
+  if klog | grep -q "KernelSU: welcome to KernelSU version"; then
     ok "KernelSU 内核侧已就绪"
   else
     bad "dmesg 里没有 KernelSU 的版本串"
@@ -79,13 +90,20 @@ if [ "$(id -u)" = "0" ]; then
   echo "  -- syscall-table 钩子完整性（本工程的关键修复点）--"
   # 上游 legacy 分支的 syscall-table 模式原本只接管 4 个系统调用，
   # 漏掉了 manager 必需的 setresuid 与 reboot。补齐后应为 6/6。
-  if dmesg 2>/dev/null | grep -q "sth: 6/6 syscalls hooked"; then
+  if klog | grep -q "sth: 6/6 syscalls hooked"; then
     ok "syscall-table 钩子 6/6（含 setresuid + reboot）"
-  elif dmesg 2>/dev/null | grep -q "sth: [0-9]*/[0-9]* syscalls hooked"; then
-    dmesg 2>/dev/null | grep -o "sth: [0-9]*/[0-9]* syscalls hooked" | head -1 | sed 's/^/    /'
+  elif klog | grep -q "sth: [0-9]*/[0-9]* syscalls hooked"; then
+    klog | grep -o "sth: [0-9]*/[0-9]* syscalls hooked" | head -1 | sed 's/^/    /'
     bad "钩子数量不足 6 —— setresuid/reboot 没接管，manager 一定连不上"
   else
     bad "dmesg 里没有 'sth: N/M syscalls hooked' —— syscall-table 钩子根本没生效"
+  fi
+
+  # 这个错误串是本工程第三个修复点（patch_memory 物理地址解析）的直接症状：
+  #   上游用 pmd_leaf()/pud_leaf()/p4d_leaf() 判断大页，这三个宏在 4.19 上不存在，
+  #   而内核镜像是 2MB block 映射，于是 pmd_bad() 恒为真 -> 每个 patch 都失败。
+  if klog | grep -q "failed to find phy addr for patch"; then
+    bad "内核报 'failed to find phy addr for patch' —— patch_memory 物理地址解析失败，钩子一个都没装上"
   fi
 
   echo
@@ -94,12 +112,12 @@ if [ "$(id -u)" = "0" ]; then
   # 于是 init second_stage 与 zygote 的两个探测点一次都不会触发：
   #   init second_stage -> apply_kernelsu_rules()  （不应用 SELinux 规则就读不到 packages.list）
   #   zygote exec        -> on_post_fs_data()       （不注册 fsnotify 就没有识别触发器）
-  if dmesg 2>/dev/null | grep -q "sth: init second_stage executed"; then
+  if klog | grep -q "sth: init second_stage executed"; then
     ok "init second_stage 探测命中 —— SELinux 规则已应用（内核能读 packages.list）"
   else
     bad "没有 'sth: init second_stage executed' —— SELinux 规则没应用，内核读不到 packages.list"
   fi
-  if dmesg 2>/dev/null | grep -q "sth: exec zygote"; then
+  if klog | grep -q "sth: exec zygote"; then
     ok "zygote 探测命中 —— fsnotify 观察器已注册（manager 识别的触发器就位）"
   else
     bad "没有 'sth: exec zygote' —— fsnotify 观察器没注册，manager 永远识别不出来"
@@ -107,18 +125,18 @@ if [ "$(id -u)" = "0" ]; then
 
   echo
   echo "  -- manager 身份识别与 fd 安装 --"
-  if dmesg 2>/dev/null | grep -q "packages.list detected"; then
+  if klog | grep -q "packages.list detected"; then
     ok "fsnotify 收到了 packages.list 事件（识别链路被触发）"
   else
     info "还没有 'packages.list detected' —— 本次开机 PMS 尚未重写 packages.list（正常，靠主动识别兜底）"
   fi
-  if dmesg 2>/dev/null | grep -q "Crowning manager"; then
-    dmesg 2>/dev/null | grep "Crowning manager" | head -1 | sed 's/^/    /'
+  if klog | grep -q "Crowning manager"; then
+    klog | grep "Crowning manager" | head -1 | sed 's/^/    /'
     ok "内核已认出 manager（throne_tracker 记录了它的 uid）"
   else
     info "还没有 'Crowning manager' —— manager 还没被启动过，启动后再跑一次"
   fi
-  if dmesg 2>/dev/null | grep -q "install fd for manager"; then
+  if klog | grep -q "install fd for manager"; then
     ok "setresuid 钩子命中 manager 并装了 driver fd"
   else
     info "还没有 'install fd for manager' —— 启动 manager 后再跑一次"
@@ -126,7 +144,7 @@ if [ "$(id -u)" = "0" ]; then
 
   echo
   echo "  -- NoMount --"
-  if dmesg 2>/dev/null | grep -q "NoMount: Loaded successfully"; then
+  if klog | grep -q "NoMount: Loaded successfully"; then
     ok "NoMount 内核侧已就绪（key type 注册成功）"
   else
     bad "dmesg 里没有 NoMount: Loaded successfully"

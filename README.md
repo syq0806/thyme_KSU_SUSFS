@@ -495,6 +495,103 @@ if (setresuid(uid, uid, uid) == -1) { ... }     // 后切 uid
 > 但那条路径只在「拿不到 fd」时才会走，而第 3 步成功就有 fd、走 ioctl 正常通路，
 > 所以不影响。
 
+#### (6) `patch_memory.c` 的物理地址解析在 4.19 上必然失败（**第四个缺陷，真机才暴露**）
+
+前五个缺陷修完后，真机日志给出了这一行 —— 六个补丁**一个都没成功**：
+
+```
+KernelSU: sth: sys_call_table=0xffffff94eb0587a0
+KernelSU: sth: patch syscall 221: 0xffffff94ea002894 -> 0xffffff94ea002c64
+KernelSU: failed to find phy addr for patch dst addr 0xffffff94eb058e88
+KernelSU: sth: patch syscall 221 failed
+```
+
+（221=execve、281=execveat、48=faccessat、79=newfstatat、147=setresuid、142=reboot 逐个同样失败）
+
+`patch_memory.c` 的 `phys_from_virt()` 手工遍历 `init_mm`，靠三个宏识别大页：
+
+```c
+#if defined(p4d_leaf) ... #endif
+#if defined(pud_leaf) ... #endif
+#if defined(pmd_leaf) ... #endif
+if (pmd_none(*pmd) || pmd_bad(*pmd))
+    goto fail;
+```
+
+**这三个宏在 4.19 的 arm64 上都不存在**（4.19 用的是 `pmd_sect()` / `pud_sect()`），
+于是所有 leaf 分支被预处理器整体编译掉。而内核镜像（`.text` / `.rodata`，
+`sys_call_table` 就在 `.rodata`）在 `CONFIG_STRICT_KERNEL_RWX=y` 下是 **2MB block 映射**，
+`pmd_bad()` 的定义是
+
+```c
+#define pmd_bad(pmd) (!(pmd_val(pmd) & PMD_TABLE_BIT))
+```
+
+对 block 描述符（`bits[1:0] = 00`）返回 **true** → 必然 `goto fail`。
+
+> 换句话说：**只要内核镜像是 block 映射，这段代码在 4.19 上 100% 失败**，
+> 与机型、与具体配置细节无关。上游大概只在 5.x GKI（4KB 页映射 rodata）上验证过。
+
+修法：patch 目标恒为 `sys_call_table[]` 的槽位（内核镜像地址），
+而 arm64 的 `__virt_to_phys()` 本身就已经用 `kimage_voffset` 处理镜像地址：
+
+```c
+#define __virt_to_phys_nodebug(x) ({                     \
+    phys_addr_t __x = (phys_addr_t)(x);                  \
+    __is_lm_address(__x) ? __lm_to_phys(__x) :           \
+                           __kimg_to_phys(__x); })
+```
+
+直接用它，不再手写页表遍历（`phys_from_virt()` 保留给 x86_64 分支）。
+对应 `fix-ksun-4.19.sh` 第 6 步。
+
+#### (7) zygote 探测用 `strcmp` 全等，命中不了 `app_process64`（**第五个缺陷**）
+
+第 6 步修完后 6 个钩子全部装上：
+
+```
+sth: 6/6 syscalls hooked
+sth: init second_stage executed
+```
+
+但 **`sth: exec zygote` 没有出现**，manager 也一直不 Crowning。原因：
+真机上 init 执行的是
+
+```
+/system/bin/app_process64 -Xzygote /system/bin --zygote --start-system-server
+```
+
+（`init.zygote64.rc` 里写死的；32 位补位是 `app_process32`），
+而我们补的探测函数写的是 `strcmp(path, "/system/bin/app_process")` 全等。
+上游的判定本来就是**前缀匹配**：
+
+```c
+!memcmp(filename->name, app_process, sizeof(app_process) - 1)
+```
+
+这条的影响是**链式**的，非常隐蔽：
+
+```
+zygote 探测不触发
+  -> on_post_fs_data() 不执行
+  -> ksu_observer_init() 不注册 /data/system 的 fsnotify
+  -> PMS 重写 /data/system/packages.list 时没有事件
+  -> track_throne(false) 只剩开机那一次（还早于 PMS 写盘）
+  -> ksu_manager_appid 一直 -1 -> manager 永远「不支持 | 未集成」
+```
+
+改成前缀匹配后，完整链路一次打通（真机实测）：
+
+```
+sth: 6/6 syscalls hooked
+sth: init second_stage executed
+sth: exec zygote, /data prepared
+Crowning manager: com.rifsxd.ksunext(uid=10173)
+install fd for manager: 10173
+```
+
+对应 `fix-ksun-4.19.sh` 第 7 步。
+
 ---
 
 ## 三、三条铁律（缺一条就变砖）
