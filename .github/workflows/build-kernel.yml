@@ -1,6 +1,6 @@
-name: Build thyme kernel (KernelSU + SUSFS)
+name: Build thyme kernel (KernelSU-Next + NoMount)
 
-# 小米10S (thyme) LineageOS 24 内核 + 官方 KernelSU v1.0.5 + SUSFS
+# 小米10S (thyme) LineageOS 24 内核 + KernelSU-Next v3.4.2 + NoMount
 #
 # 关键设计：
 #   1. 内核源码钉死 commit 6b34d2476532 —— 设备当前正在跑这个 commit。
@@ -9,13 +9,14 @@ name: Build thyme kernel (KernelSU + SUSFS)
 #   3. 配置基底复现 LineageOS 官方构建流程：
 #      vendor/kona-perf_defconfig + vendor/debugfs.config
 #      + vendor/xiaomi/sm8250-common.config + vendor/xiaomi/thyme.config
-#      （已逐行 diff 验证：结果与设备实测 /proc/config.gz 仅差编译器版本项）
+#      （已逐行 diff 验证：与设备实测 /proc/config.gz 仅差编译器版本项）
 #   4. 编译器固定用官方同款 clang r596125 —— CONFIG_MODVERSIONS 的符号 CRC
 #      必须与 LineageOS 官方编译的 vendor 模块对得上，否则模块加载失败。
-#   5. 打开 CONFIG_KPROBES，让 KernelSU 走 kprobe 钩子路径 —— 完全不需要
+#   5. 打开 CONFIG_KPROBES，让 KernelSU-Next 走 kprobe 钩子路径 —— 完全不需要
 #      手工修改内核源码（fs/exec.c / kernel/cred.c / fs/namei.c 等）。
+#   6. NoMount（maxsteeel/nomount）以 built-in 方式编入内核：4.19 无预编译 LKM。
 #
-# 产物：Image、dtbo、AnyKernel3 直刷包。
+# 产物：Image、dtbo、AnyKernel3 直刷包、KSUN manager APK、NoMount 用户态模块。
 
 on:
   workflow_dispatch:
@@ -23,9 +24,15 @@ on:
       kernel_ref:
         description: 内核源码 commit（必须与设备当前内核一致）
         default: 6b34d24765327d746074c8e53b5ad0d24a51acc7
-      susfs_ref:
-        description: susfs4ksu commit（kernel-4.19 分支）
-        default: 001e699
+      ksun_ref:
+        description: KernelSU-Next commit（KSUN v3.4.2）
+        default: c0f28980a3179a3b87f444c64058de733d8af705
+      nomount_ref:
+        description: NoMount (maxsteeel/nomount) commit
+        default: 0824fe86a1c105cdf4a120b9263e00ef619a14a1
+      nomount_module_tag:
+        description: NoMount 用户态 metamodule release
+        default: v2.3.1
       release:
         description: 发布 GitHub Release
         type: boolean
@@ -33,7 +40,8 @@ on:
 
 env:
   KERNEL_REPO: https://github.com/LineageOS/android_kernel_xiaomi_sm8250.git
-  SUSFS_REPO: https://gitlab.com/simonpunk/susfs4ksu.git
+  NOMOUNT_REPO: https://github.com/maxsteeel/nomount.git
+  KSUN_REPO: https://github.com/KernelSU-Next/KernelSU-Next.git
   # 设备官方内核用的就是这个 clang（见 /proc/version）：
   #   Android (15071444, +pgo, +bolt, +lto, +mlgo, based on r596125) clang version 22.0.2
   # 必须用同一个编译器，否则 CONFIG_MODVERSIONS 的符号 CRC 会与 LineageOS 官方
@@ -86,21 +94,25 @@ jobs:
           clang/bin/clang --version | grep -q "$EXPECT_CC" \
             || { echo "::error::clang 版本不对，期望含 $EXPECT_CC"; exit 1; }
 
-      - name: "🌿 Fetch SUSFS (kernel-4.19)"
+      - name: "🧩 Fetch NoMount (maxsteeel/nomount)"
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch kernel-4.19 "$SUSFS_REPO" susfs4ksu
-          cd susfs4ksu
-          git log --oneline -1
-          echo "SUSFS_SHA=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
-          test -f kernel_patches/50_add_susfs_in_kernel-4.19.patch
-          test -f kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch
+          ref="${{ inputs.nomount_ref }}"
+          git clone --filter=blob:none --no-checkout "$NOMOUNT_REPO" nomount
+          git -C nomount fetch --depth 1 origin "$ref"
+          git -C nomount checkout --detach FETCH_HEAD
+          actual=$(git -C nomount rev-parse HEAD)
+          expected=$(git -C nomount rev-parse "$ref^{commit}")
+          [ "$actual" = "$expected" ] || { echo "::error::NoMount commit mismatch"; exit 1; }
+          echo "NOMOUNT_SHA=$actual" >> "$GITHUB_ENV"
 
-      - name: "🔗 Integrate KernelSU v1.0.5 + SUSFS"
+      - name: "🔗 Integrate KernelSU-Next + NoMount"
         working-directory: kernel
         run: |
           set -euo pipefail
-          bash "$GITHUB_WORKSPACE/scripts/integrate.sh" "$PWD" "$GITHUB_WORKSPACE/susfs4ksu"
+          bash "$GITHUB_WORKSPACE/scripts/integrate.sh" \
+            "$PWD" "$GITHUB_WORKSPACE/nomount"
+          echo "KSUN_SHA=$(git -C KernelSU-Next rev-parse --short HEAD)" >> "$GITHUB_ENV"
 
       - name: "⚙️ Prepare config"
         working-directory: kernel
@@ -116,34 +128,24 @@ jobs:
           echo "-g6b34d2476532" > .scmversion
 
           # 配置基底：完整复现 LineageOS 官方内核构建流程
-          #   vendor/kona-perf_defconfig
-          # + vendor/debugfs.config
-          # + vendor/xiaomi/sm8250-common.config
-          # + vendor/xiaomi/thyme.config
-          # 已本地逐行 diff 验证：结果与设备实测 /proc/config.gz 仅差编译器版本项
-          # 与我们主动添加的 KSU/SUSFS 项，其余完全一致。
           make -s O=out vendor/kona-perf_defconfig
 
-          # 叠加官方 config 片段 + KSU/SUSFS 片段
+          # 叠加官方 config 片段 + KSUN/NoMount 片段
           ARCH=arm64 scripts/kconfig/merge_config.sh -m -O "$PWD/out" "$PWD/out/.config" \
             arch/arm64/configs/vendor/debugfs.config \
             arch/arm64/configs/vendor/xiaomi/sm8250-common.config \
             arch/arm64/configs/vendor/xiaomi/thyme.config \
-            "$GITHUB_WORKSPACE/configs/ksu-susfs.config"
-
-          # 打开 KPROBES：让 KernelSU 走 kprobe 钩子路径，无需改内核源码
-          ./scripts/config --file out/.config -e KPROBES
-          ./scripts/config --file out/.config -e KPROBE_EVENTS
-          ./scripts/config --file out/.config -e HAVE_KPROBES
+            "$GITHUB_WORKSPACE/configs/ksun-nomount.config"
 
           # 让 Kconfig 真正求值（merge_config.sh -m 只做文本合并）
           make -s O=out olddefconfig
 
           echo "--- 关键配置 ---"
-          grep -E '^CONFIG_(KSU|KSU_SUSFS|KPROBES|KPROBE_EVENTS|HAVE_KPROBES)=' out/.config | sort
-          grep -q '^CONFIG_KSU=y'          out/.config || { echo "::error::CONFIG_KSU 未启用"; exit 1; }
-          grep -q '^CONFIG_KSU_SUSFS=y'   out/.config || { echo "::error::CONFIG_KSU_SUSFS 未启用"; exit 1; }
-          grep -q '^CONFIG_KPROBES=y'     out/.config || { echo "::error::CONFIG_KPROBES 未启用"; exit 1; }
+          grep -E '^CONFIG_(KSU|KSU_DEBUG|NOMOUNT|KPROBES|KPROBE_EVENTS|KEYS)=' out/.config | sort
+          grep -q '^CONFIG_KSU=y'       out/.config || { echo "::error::CONFIG_KSU 未启用"; exit 1; }
+          grep -q '^CONFIG_NOMOUNT=y'   out/.config || { echo "::error::CONFIG_NOMOUNT 未启用"; exit 1; }
+          grep -q '^CONFIG_KPROBES=y'   out/.config || { echo "::error::CONFIG_KPROBES 未启用"; exit 1; }
+          grep -q '^CONFIG_EXT4_FS=y'   out/.config || { echo "::error::CONFIG_EXT4_FS 未启用（CONFIG_KSU 依赖它）"; exit 1; }
 
           echo "--- 版本串自检 ---"
           rel=$(make -s O=out kernelrelease)
@@ -163,14 +165,18 @@ jobs:
           export PATH="$GITHUB_WORKSPACE/clang/bin:$PATH"
           export ARCH=arm64 SUBARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
                  CLANG_TRIPLE=aarch64-linux-gnu- LLVM=1 LLVM_IAS=1 CC=clang HOSTCC=clang
-          M="make O=out -j$(nproc)"
-          $M Image 2>&1 | tail -40
+          # 注意：不要用 `make ... | tail -N` —— tail 提前关闭管道会让 clang 报
+          # "LLVM ERROR: IO failure on output stream: Broken pipe" 并导致 make 失败。
+          if ! make O=out Image -j"$(nproc)" > build.log 2>&1; then
+            echo "::error::内核编译失败，日志末尾："
+            tail -80 build.log
+            exit 1
+          fi
           # dtbo 单独构建，失败不致命（我们不刷 dtbo，只作对比用）
-          make O=out dtbo 2>&1 | tail -10 || echo "::warning::dtbo 构建失败（非致命）"
+          make O=out dtbo > dtbo.log 2>&1 || echo "::warning::dtbo 构建失败（非致命）"
 
           echo "--- 产物 ---"
           ls -lh out/arch/arm64/boot/Image
-          out/arch/arm64/boot/Image > /dev/null
 
           echo "--- 内核内嵌版本串 ---"
           strings out/arch/arm64/boot/Image | grep -m1 -E '^Linux version [0-9]+\.[0-9]+'
@@ -178,10 +184,59 @@ jobs:
           echo "built=$ours target=$EXPECT_RELEASE"
           [ "$ours" = "$EXPECT_RELEASE" ] || { echo "::error::版本串不符，vendor 模块会加载失败"; exit 1; }
 
-          echo "--- KSU/SUSFS 特征 ---"
-          for s in ksu_kprobe_init ksu_handle_prctl susfs_sus_path susfs_sus_mount; do
+          echo "--- KSUN / NoMount 特征 ---"
+          for s in ksu_handle_prctl ksu_allow_gate nomount_susfs; do
             printf "  %-22s %s\n" "$s" "$(strings out/arch/arm64/boot/Image | grep -c "$s")"
           done
+          grep -c "NoMount" build.log || true
+
+      - name: "📱 Fetch matching KernelSU-Next manager APK"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          mkdir -p out/manager
+          KSUN_FULL_SHA=$(git -C kernel/KernelSU-Next rev-parse HEAD)
+          count=$(git -C kernel/KernelSU-Next rev-list --count HEAD)
+          ksuver=$((30000 + count))
+          echo "KSUN version = $ksuver (commit $KSUN_FULL_SHA)"
+
+          run_id=$(gh api --method GET \
+            "repos/KernelSU-Next/KernelSU-Next/actions/workflows/build-manager-ci.yml/runs" \
+            -f per_page=100 -f head_sha="$KSUN_FULL_SHA" \
+            --jq '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty' 2>/dev/null || true)
+          if [ -z "$run_id" ]; then
+            echo "::warning::未找到 KSUN $KSUN_FULL_SHA 对应的 manager CI run，跳过 manager APK"
+            exit 0
+          fi
+          echo "Manager CI run: $run_id"
+          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors \
+               "https://nightly.link/KernelSU-Next/KernelSU-Next/actions/runs/$run_id/manager.zip" \
+               -o manager.zip; then
+            echo "::warning::manager APK 下载失败，不影响内核产物"
+            exit 0
+          fi
+          unzip -oq manager.zip -d out/manager
+          find out/manager -name '*.apk' -exec cp {} out/manager/ \; 2>/dev/null || true
+          ls -lh out/manager/
+
+      - name: "🧩 Fetch NoMount userspace metamodule"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -uo pipefail
+          mkdir -p out/nomount
+          tag="${{ inputs.nomount_module_tag }}"
+          if ! gh release download "$tag" -R maxsteeel/nomount \
+               -p 'NoMount-*-release-*.zip' -D out/nomount 2>/dev/null; then
+            echo "::warning::NoMount 用户态模块下载失败，不影响内核产物"
+            exit 0
+          fi
+          module=$(find out/nomount -maxdepth 1 -type f -name 'NoMount-*-release-*.zip' -print -quit)
+          [ -n "$module" ] || { echo "::warning::NoMount 模块 ZIP 未找到"; exit 0; }
+          unzip -l "$module" | grep -qE ' module\.prop$' || { echo "::warning::NoMount 模块内容异常"; exit 0; }
+          echo "NOMOUNT_MODULE=$module"
+          ls -lh out/nomount/
 
       - name: "📦 Package AnyKernel3"
         run: |
@@ -189,7 +244,7 @@ jobs:
           git clone --depth 1 https://github.com/osm0sis/AnyKernel3 ak3
           rm -rf ak3/.git ak3/modules ak3/patch ak3/ramdisk ak3/README.md
           sed -i \
-            -e "s|^kernel.string=.*|kernel.string=thyme LineageOS 24 KernelSU+SUSFS|" \
+            -e "s|^kernel.string=.*|kernel.string=thyme LineageOS 24 KSUN + NoMount|" \
             -e 's/^do.devicecheck=.*/do.devicecheck=1/' \
             -e 's/^device.name1=.*/device.name1=thyme/' \
             -e 's/^device.name2=.*/device.name2=/' -e 's/^device.name3=.*/device.name3=/' \
@@ -198,15 +253,15 @@ jobs:
             -e 's|^BLOCK=.*|BLOCK=boot;|' -e 's/^IS_SLOT_DEVICE=.*/IS_SLOT_DEVICE=1;/' \
             ak3/anykernel.sh
           gzip -9 -c kernel/out/arch/arm64/boot/Image > ak3/Image.gz
-          (cd ak3 && zip -q -r9 "../AK3_thyme_KSU_SUSFS.zip" .)
+          (cd ak3 && zip -q -r9 "../AK3_thyme_KSUN_NoMount.zip" .)
           mkdir -p out
-          cp AK3_thyme_KSU_SUSFS.zip out/
+          cp AK3_thyme_KSUN_NoMount.zip out/
           cp kernel/out/arch/arm64/boot/Image out/
           ls -lh out/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: thyme-ksu-susfs-${{ github.run_number }}
+          name: thyme-ksun-nomount-${{ github.run_number }}
           path: out/
 
       - name: "🏷️ Release"
@@ -215,16 +270,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="thyme-ksu-susfs-${{ github.run_number }}"
-          gh release create "$tag" out/AK3_thyme_KSU_SUSFS.zip out/Image \
+          tag="thyme-ksun-nomount-${{ github.run_number }}"
+          gh release create "$tag" out/AK3_thyme_KSUN_NoMount.zip out/Image \
             --title "$tag" --notes "device: Xiaomi Mi 10S (thyme)
           kernel source: $KERNEL_SHA
           kernel release: $EXPECT_RELEASE
-          SUSFS: $SUSFS_SHA
-          KernelSU: v1.0.5
+          KernelSU-Next: ${KSUN_SHA:-$(git -C kernel/KernelSU-Next rev-parse --short HEAD 2>/dev/null || echo unknown)}
+          NoMount: ${NOMOUNT_SHA:-unknown}
+          NoMount userspace module: ${{ inputs.nomount_module_tag }}
 
           刷入二选一：
-            recovery 刷 AK3_thyme_KSU_SUSFS.zip
+            recovery 刷 AK3_thyme_KSUN_NoMount.zip
             或 fastboot flash boot <重打包的 boot.img>
 
           注意：kernel release 必须与手机 /proc/version 一致，否则 vendor 模块加载失败。"
