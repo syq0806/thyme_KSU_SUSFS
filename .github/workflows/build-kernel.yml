@@ -219,12 +219,18 @@ jobs:
           #   reboot    -> supercall 通道（ksu_handle_sys_reboot 只被 reboot 钩子调用）
           # 上游 legacy 分支的 table 模式漏了这两个，scripts/fix-ksun-4.19.sh 第 4 步补上。
           # 少了任何一个，manager 都拿不到 fd —— 内核能编译、能启动，但 root 完全不成立。
-          nmout=$(llvm-nm out/vmlinux 2>/dev/null || true)
-          [ -n "$nmout" ] || { echo "::error::llvm-nm 读不出 vmlinux 符号"; exit 1; }
+          # 注意：不要写 `echo "$nmout" | grep -q ...`。
+          # grep -q 命中即退出会让上游 echo 收到 SIGPIPE，
+          # 而 GitHub runner 的 bash 默认带 `set -o pipefail`，
+          # 于是整条管道返回 141，被误判成「符号缺失」而失败
+          # （真缺符号时 grep 反而会正常读完、返回 1，逻辑正好反了）。
+          # 先落盘再 grep，彻底避开这个坑。
+          llvm-nm out/vmlinux > out/vmlinux.nm 2>/dev/null || true
+          [ -s out/vmlinux.nm ] || { echo "::error::llvm-nm 读不出 vmlinux 符号"; exit 1; }
           for sym in ksu_sth_setresuid ksu_sth_reboot \
                      ksu_handle_sys_reboot ksu_handle_setresuid \
                      __arm64_sys_reboot __arm64_sys_setresuid; do
-            if ! echo "$nmout" | grep -qE " [tT] ${sym}(\.|$)"; then
+            if ! grep -qE " [tT] ${sym}(\.|$)" out/vmlinux.nm; then
               echo "::error::vmlinux 里缺少 $sym —— setresuid/reboot 钩子没编进去，manager 拿不到 fd"
               exit 1
             fi

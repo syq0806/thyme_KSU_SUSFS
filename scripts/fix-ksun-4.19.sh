@@ -225,11 +225,18 @@ static long ksu_sth_setresuid(const struct pt_regs *regs)
 	uid_t euid = (uid_t)PT_REGS_PARM2(regs);
 	uid_t suid = (uid_t)PT_REGS_PARM3(regs);
 
-	// 与 kprobes 模式（hook_manager.c 的 ksu_sys_enter_handler）严格一致：
-	// old_uid 用 current_uid()，new_uid 用 euid。
-	// 命中 manager 时会 disable_seccomp() + ksu_install_fd()，
-	// 这正是 manager 拿到 driver fd 的路径。
-	ksu_handle_setresuid(current_uid().val, euid);
+	// 与 kprobes 模式（hook_manager.c 的 ksu_sys_enter_handler）逐字一致：
+	// old_uid 用 current_uid()，new_uid 用 **ruid（PARM1）**。
+	// AOSP zygote 在 fork 子进程里调用 setresuid(uid, uid, uid)（三个参数相同，
+	// 见 frameworks/base/core/jni/com_android_internal_os_Zygote.cpp），
+	// 所以 PARM1/PARM2/PARM3 等价；这里仍然取 PARM1 以与上游保持一致。
+	//
+	// 命中 manager 时会 disable_seccomp() + ksu_install_fd()：
+	//   - disable_seccomp()：Android 的 zygote 是「先装 app 域 seccomp 过滤器、
+	//     再调 setresuid」（同文件 SetUpSeccompFilter() 在 setresuid 之前），
+	//     所以此刻解除 seccomp 正好放行 manager 后续的 reboot supercall。
+	//   - ksu_install_fd()：给 manager 进程装 [ksu_driver] 匿名 inode。
+	ksu_handle_setresuid(current_uid().val, ruid);
 
 	return ksu_sth_call_orig(__NR_setresuid, regs);
 }
@@ -309,6 +316,26 @@ if 'why-reboot-and-setresuid' not in s:
         ' * syscall_regfunc 是 5.10 才有的符号，4.19 上注册必然失败，\n'
         ' * zygote 就永远不会被标记 -> manager 启动时的 setresuid 不被捕获 -> 死锁。\n'
         ' * sys_call_table 的钩子全局无条件生效，不依赖线程标记。\n'
+        ' *\n'
+        ' * manager 侧的完整握手链路（已对 manager APK 反汇编核实）：\n'
+        ' *\n'
+        ' *  1) 内核开机时扫描 /data/system/packages（throne_tracker），\n'
+        ' *     按包名认出 manager 并记下它的 uid（ksu_set_manager_appid）。\n'
+        ' *  2) zygote fork 出 manager 进程，子进程调用 setresuid(uid,uid,uid)\n'
+        ' *     -> 本文件的 setresuid 钩子命中 is_uid_manager()\n'
+        ' *        -> disable_seccomp()：Android 是「先装 app 域 seccomp 过滤器、\n'
+        ' *           再调 setresuid」，此刻解除过滤器，manager 之后才能调 reboot；\n'
+        ' *        -> ksu_install_fd()：装 [ksu_driver] 匿名 inode（O_CLOEXEC，\n'
+        ' *           会被随后的 exec 关闭，所以 manager 还要走下面第 3 步）。\n'
+        ' *  3) manager 进程内加载 libksud.so，原生调用\n'
+        ' *        reboot(0xDEADBEEF, 0xCAFEBABE, 0, &fd)\n'
+        ' *     -> 本文件的 reboot 钩子 -> ksu_handle_sys_reboot()\n'
+        ' *        -> 命中 KSU_INSTALL_MAGIC2，task_work 把 fd 写回用户态 &fd。\n'
+        ' *        此处不再受 seccomp 限制（第 2 步已解除），且不经过 exec，fd 存活。\n'
+        ' *  4) manager 的 libkernelsu.so 扫描 /proc/self/fd 找到名为 [ksu_driver]\n'
+        ' *     的 fd，之后全部走 ioctl(KSU_IOCTL_*) 通信。\n'
+        ' *\n'
+        ' * 缺任何一个钩子，manager 都会停在「未连接」。\n'
         ' */\n'
     )
     open(sth, 'w', encoding='utf-8').write(s)
