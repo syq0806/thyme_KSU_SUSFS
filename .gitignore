@@ -4,3 +4,6 @@ out/
 *.log
 __pycache__/
 *.pyc
+
+# CI 产物下载与本地对比目录
+ci-out/

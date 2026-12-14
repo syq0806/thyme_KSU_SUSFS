@@ -260,6 +260,22 @@ jobs:
           fi
           ls -lh out/manager/
 
+      - name: "🔐 Verify manager APK signature"
+        run: |
+          set -euo pipefail
+          # 内核只认「特定签名证书」的 manager（KSU_NEXT_MANAGER_HASH/SIZE）。
+          # 这一关过了，才说明装到手机上的 manager 能被这个内核驱动起来。
+          # 期望值直接从集成进来的内核源码里读，上游改了常量也会被挡住。
+          if [ ! -f out/manager/manager.apk ]; then
+            echo "::warning::manager APK 不存在，跳过签名校验"
+            exit 0
+          fi
+          kbuild="kernel/KernelSU-Next/kernel/Kbuild"
+          [ -f "$kbuild" ] || { echo "::error::找不到 $kbuild"; exit 1; }
+          python3 "$GITHUB_WORKSPACE/scripts/apk_cert_hash.py" \
+            out/manager/manager.apk --kbuild "$kbuild" \
+            || { echo "::error::manager APK 的签名证书与内核期望不符，内核会拒绝这个 manager"; exit 1; }
+
       - name: "🧩 Fetch NoMount userspace metamodule"
         env:
           GH_TOKEN: ${{ github.token }}
@@ -312,13 +328,33 @@ jobs:
         run: |
           set -euo pipefail
           tag="thyme-ksun-nomount-${{ github.run_number }}"
-          gh release create "$tag" out/AK3_thyme_KSUN_NoMount.zip out/Image \
+
+          # manager APK 与 NoMount 用户态模块是「可选下载」的（拿不到就跳过），
+          # 所以这里按实际存在的文件动态组装参数列表，不能写死路径。
+          assets=()
+          [ -f out/AK3_thyme_KSUN_NoMount.zip ] && assets+=("out/AK3_thyme_KSUN_NoMount.zip")
+          [ -f out/Image ] && assets+=("out/Image")
+          [ -f out/manager/manager.apk ] && assets+=("out/manager/manager.apk")
+          while IFS= read -r m; do
+            [ -n "$m" ] && assets+=("$m")
+          done < <(find out/nomount -maxdepth 1 -type f -name 'NoMount-*-release-*.zip' 2>/dev/null || true)
+
+          if [ "${#assets[@]}" -eq 0 ]; then
+            echo "::error::没有任何可发布的产物"; exit 1
+          fi
+          echo "发布资产：${assets[*]}"
+
+          gh release create "$tag" "${assets[@]}" \
             --title "$tag" --notes "device: Xiaomi Mi 10S (thyme)
           kernel source: $KERNEL_SHA
           kernel release: $EXPECT_RELEASE
           KernelSU-Next: ${KSUN_SHA:-unknown} (legacy branch, kernel version ${KSUN_VERSION:-?})
-          NoMount: ${NOMOUNT_SHA:-unknown}
+          NoMount: ${NOMOUNT_SHA:-unknown} (built-in, CONFIG_NOMOUNT=y)
           NoMount userspace module: ${{ inputs.nomount_module_tag }}
+
+          内核已内建 NoMount（CONFIG_NOMOUNT=y），用户态模块无需加载任何 .ko
+          ——模块脚本用 \`nm version\` 探测内核是否内建 NoMount，
+          成功即直接使用；zip 里没有匹配 4.19 的预编译 .ko，属正常。
 
           刷入二选一：
             recovery 刷 AK3_thyme_KSUN_NoMount.zip
